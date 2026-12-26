@@ -207,6 +207,17 @@ app.post("/api/server", (req, res) => {
 // START SERVER
 // =====================================================
 
-app.listen(8787, "0.0.0.0", () => {
-  console.log("Server running on port 8787");
-});
+// =====================================================
+// START SERVER
+// =====================================================
+
+if (require.main === module) {
+  const port = Number(process.env.PORT || 8787);
+  const host = process.env.HOST || "0.0.0.0";
+
+  app.listen(port, host, () => {
+    console.log(`Server running on ${host}:${port}`);
+  });
+}
+
+module.exports = app;
