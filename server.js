@@ -6,6 +6,9 @@ const {
 } = require("./src/validation/thermostat.validation");
 const { validateTelemetry } = require("./src/validation/telemetry.validation");
 const { withDeviceStatus } = require("./src/services/device.service");
+const { CommandManager } = require("./src/services/command.service");
+
+const commandManager = new CommandManager();
 app.use(cors());
 app.use(express.json());
 
@@ -70,7 +73,31 @@ app.post("/api/esp", (req, res) => {
   } else if (previous.sensorStatus !== telemetry.sensorStatus) {
     console.log(`${id}: Sensor status changed to ${telemetry.sensorStatus}`);
   }
+  // ===================================================
+  // PROTOCOL VERSION 2
+  // ===================================================
 
+  if (telemetry.protocolVersion === 2) {
+    // Do not carry outdated legacy commands into the
+    // new protocol.
+
+    delete cmdStore[id];
+
+    // Process acknowledgement before selecting the
+    // next command.
+
+    if (req.body.ack) {
+      commandManager.acknowledge(telemetry, req.body.ack);
+    }
+
+    const command = commandManager.nextForDevice(telemetry);
+
+    return res.json({
+      ok: true,
+      protocolVersion: 2,
+      command,
+    });
+  }
   // ===================================================
   // LEGACY COMMAND HANDLING
   // ===================================================
@@ -110,11 +137,12 @@ app.post("/api/esp", (req, res) => {
 // =====================================================
 // WEBSITE → SERVER
 // =====================================================
+// =====================================================
+// WEBSITE → SERVER
+// =====================================================
 
 app.post("/api/server", (req, res) => {
   const { id, cmd: incomingCmd } = req.body || {};
-
-  // Detect read-only polling requests.
 
   const isEmptyCommand =
     incomingCmd !== null &&
@@ -126,7 +154,7 @@ app.post("/api/server", (req, res) => {
     incomingCmd !== undefined && incomingCmd !== null && !isEmptyCommand;
 
   // ===================================================
-  // VALIDATE COMMAND
+  // VALIDATE AND QUEUE COMMAND
   // ===================================================
 
   if (hasCommand) {
@@ -146,30 +174,72 @@ app.post("/api/server", (req, res) => {
       });
     }
 
-    // Store only validated parameters.
+    const device = dataStore[id];
 
-    cmdStore[id] = {
-      ...(cmdStore[id] || {}),
-      ...result.value,
-    };
+    if (device?.protocolVersion === 2) {
+      const queued = commandManager.queue(device, result.value);
 
-    console.log(`Command for ${id}:`, cmdStore[id]);
+      if (!queued.ok) {
+        return res.status(409).json({
+          ok: false,
+          error: queued.error,
+        });
+      }
+
+      console.log(`Command queued for ${id}:`, queued.command.commandId);
+    } else {
+      // Legacy protocol
+
+      cmdStore[id] = {
+        ...(cmdStore[id] || {}),
+        ...result.value,
+      };
+    }
   }
+
+  // ===================================================
+  // DEVICE STATUS
+  // ===================================================
+
+  const now = Date.now();
+
+  const rooms = Object.values(dataStore).map((device) => ({
+    ...withDeviceStatus(device, now),
+
+    commandStatus:
+      device.protocolVersion === 2 ? commandManager.getStatus(device.id) : null,
+  }));
+
+  // ===================================================
+  // COMMAND STATUS
+  // ===================================================
+
+  const device = id ? dataStore[id] : null;
+
+  const commandStatus =
+    device?.protocolVersion === 2 ? commandManager.getStatus(id) : null;
+
+  const activeCommand =
+    commandStatus &&
+    (commandStatus.status === "pending" || commandStatus.status === "sent");
+
+  const cmd =
+    device?.protocolVersion === 2
+      ? activeCommand
+        ? commandStatus.values
+        : {}
+      : id
+        ? cmdStore[id] || {}
+        : {};
 
   // ===================================================
   // RESPONSE
   // ===================================================
 
-  const now = Date.now();
-
-  const rooms = Object.values(dataStore).map((device) =>
-    withDeviceStatus(device, now),
-  );
-
   res.json({
     rooms,
-
-    cmd: id ? cmdStore[id] || {} : {},
+    cmd,
+    commandStatus,
   });
 });
 

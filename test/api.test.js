@@ -62,7 +62,14 @@ function createTelemetry(id, overrides = {}) {
     ...overrides,
   };
 }
-
+function createV2Telemetry(id, overrides = {}) {
+  return createTelemetry(id, {
+    protocolVersion: 2,
+    bootId: "boot-1",
+    settingsRevision: 10,
+    ...overrides,
+  });
+}
 // =====================================================
 // TC-API-01
 // =====================================================
@@ -443,4 +450,270 @@ test("Device can be online with a sensor fault", async () => {
   assert.equal(room.sensorStatus, "unavailable");
   assert.equal(room.temp, null);
   assert.equal(room.relay, 0);
+});
+// =====================================================
+// TC-API-17
+// =====================================================
+
+test("Protocol v2 device registers without pending command", async () => {
+  const id = "Test-V2-Registration";
+
+  const result = await post("/api/esp", createV2Telemetry(id));
+
+  assert.equal(result.status, 200);
+  assert.equal(result.data.protocolVersion, 2);
+  assert.equal(result.data.command, null);
+});
+
+// =====================================================
+// TC-API-18
+// =====================================================
+
+test("Protocol v2 command is retried with same ID", async () => {
+  const id = "Test-V2-Retry";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  const queued = await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+      calibTemp: -2,
+    },
+  });
+
+  assert.equal(queued.status, 200);
+  assert.equal(queued.data.commandStatus.status, "pending");
+
+  const first = await post("/api/esp", createV2Telemetry(id));
+
+  const second = await post("/api/esp", createV2Telemetry(id));
+
+  assert.equal(first.data.command.commandId, second.data.command.commandId);
+
+  assert.deepEqual(second.data.command.values, {
+    setpoint: 25,
+    calibTemp: -2,
+  });
+
+  const website = await post("/api/server", { id });
+
+  assert.equal(website.data.commandStatus.attempts, 2);
+
+  assert.equal(website.data.commandStatus.status, "sent");
+});
+
+// =====================================================
+// TC-API-19
+// =====================================================
+
+test("Protocol v2 ACK completes command with persistence status", async () => {
+  const id = "Test-V2-ACK";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  const sent = await post("/api/esp", createV2Telemetry(id));
+
+  const ack = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      setpoint: 25,
+      settingsRevision: 11,
+      settingsPersisted: false,
+      ack: {
+        commandId: sent.data.command.commandId,
+        status: "applied",
+        settingsPersisted: false,
+      },
+    }),
+  );
+
+  assert.equal(ack.data.command, null);
+
+  const website = await post("/api/server", { id });
+
+  assert.equal(website.data.commandStatus.status, "applied");
+
+  assert.equal(website.data.commandStatus.settingsPersisted, false);
+
+  assert.deepEqual(website.data.cmd, {});
+
+  const room = website.data.rooms.find((item) => item.id === id);
+
+  assert.equal(room.setpoint, 25);
+});
+
+// =====================================================
+// TC-API-20
+// =====================================================
+
+test("Protocol v2 ignores acknowledgement with incorrect ID", async () => {
+  const id = "Test-V2-WrongACK";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  const first = await post("/api/esp", createV2Telemetry(id));
+
+  const second = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      ack: {
+        commandId: "incorrect-id",
+        status: "applied",
+        settingsPersisted: true,
+      },
+    }),
+  );
+
+  assert.equal(second.data.command.commandId, first.data.command.commandId);
+});
+
+// =====================================================
+// TC-API-21
+// =====================================================
+
+test("Local settings revision cancels pending remote command", async () => {
+  const id = "Test-V2-LocalConflict";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  const esp = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      setpoint: 22,
+      settingsRevision: 11,
+    }),
+  );
+
+  assert.equal(esp.data.command, null);
+
+  const website = await post("/api/server", { id });
+
+  assert.equal(website.data.commandStatus.status, "cancelled");
+
+  const room = website.data.rooms.find((item) => item.id === id);
+
+  assert.equal(room.setpoint, 22);
+});
+
+// =====================================================
+// TC-API-22
+// =====================================================
+
+test("Device restart prevents outdated command retry", async () => {
+  const id = "Test-V2-BootConflict";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  const restarted = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      bootId: "boot-2",
+      settingsRevision: 0,
+    }),
+  );
+
+  assert.equal(restarted.data.command, null);
+
+  const website = await post("/api/server", { id });
+
+  assert.equal(website.data.commandStatus.status, "unconfirmed");
+
+  assert.equal(website.data.commandStatus.reason, "boot_changed");
+});
+
+// =====================================================
+// TC-API-23
+// =====================================================
+
+test("Second pending command returns HTTP 409", async () => {
+  const id = "Test-V2-Busy";
+
+  await post("/api/esp", createV2Telemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  const second = await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 27,
+    },
+  });
+
+  assert.equal(second.status, 409);
+  assert.equal(second.data.ok, false);
+
+  const website = await post("/api/server", { id });
+
+  assert.equal(website.data.commandStatus.values.setpoint, 25);
+});
+
+// =====================================================
+// TC-API-24
+// =====================================================
+
+test("Invalid protocol metadata is rejected", async () => {
+  const id = "Test-V2-Invalid";
+
+  const invalidBoot = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      bootId: "",
+    }),
+  );
+
+  assert.equal(invalidBoot.status, 400);
+
+  const invalidRevision = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      settingsRevision: -1,
+    }),
+  );
+
+  assert.equal(invalidRevision.status, 400);
+
+  const unknownVersion = await post(
+    "/api/esp",
+    createV2Telemetry(id, {
+      protocolVersion: 3,
+    }),
+  );
+
+  assert.equal(unknownVersion.status, 400);
 });

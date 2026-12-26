@@ -113,7 +113,51 @@ function validateTelemetry(body) {
   value.settingsPersisted = optionalBoolean(body.settingsPersisted);
 
   value.storageStatus = optionalString(body.storageStatus, "unknown");
+  // =====================================================
+  // REMOTE CONTROL PROTOCOL
+  // =====================================================
 
+  const protocolVersion =
+    body.protocolVersion === undefined ? 1 : body.protocolVersion;
+
+  if (protocolVersion !== 1 && protocolVersion !== 2) {
+    return {
+      ok: false,
+      error: "Unsupported protocol version",
+    };
+  }
+
+  value.protocolVersion = protocolVersion;
+
+  value.bootId = null;
+  value.settingsRevision = null;
+
+  if (protocolVersion === 2) {
+    if (
+      typeof body.bootId !== "string" ||
+      body.bootId.trim().length === 0 ||
+      body.bootId.length > 64
+    ) {
+      return {
+        ok: false,
+        error: "Invalid boot ID",
+      };
+    }
+
+    if (
+      !Number.isSafeInteger(body.settingsRevision) ||
+      body.settingsRevision < 0 ||
+      body.settingsRevision > 0xffffffff
+    ) {
+      return {
+        ok: false,
+        error: "Invalid settings revision",
+      };
+    }
+
+    value.bootId = body.bootId;
+    value.settingsRevision = body.settingsRevision;
+  }
   return {
     ok: true,
     value,
