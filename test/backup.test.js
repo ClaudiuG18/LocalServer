@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-
+const { spawnSync } = require("node:child_process");
 const {
   mkdtempSync,
   rmSync,
@@ -197,4 +197,73 @@ test("Database verification detects foreign key violations", (t) => {
     () => verifyDatabase(source),
     /Database foreign key check failed/,
   );
+});
+
+// =====================================================
+// BACKUP CLI
+// =====================================================
+
+test("Backup CLI creates a verified backup", (t) => {
+  const { source, destination } = setup(t);
+
+  const result = spawnSync(
+    process.execPath,
+    [join(__dirname, "../scripts/database-backup.js"), source, destination],
+    {
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(destination));
+
+  assert.equal(verifyDatabase(destination).integrity, "ok");
+});
+
+// =====================================================
+// RESTORE CLI
+// =====================================================
+
+test("Restore CLI creates a new database without overwriting existing files", async (t) => {
+  const { directory, source, destination } = setup(t);
+
+  await backupDatabase(source, destination);
+
+  const restoredPath = join(directory, "restored.db");
+
+  const args = [
+    join(__dirname, "../scripts/database-restore.js"),
+    destination,
+    restoredPath,
+  ];
+
+  const result = spawnSync(process.execPath, args, {
+    encoding: "utf8",
+    timeout: 15000,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+
+  const restored = new DatabaseSync(restoredPath, { readOnly: true });
+
+  try {
+    const repository = new DeviceRepository(restored);
+
+    assert.equal(repository.findById("Test1").temp, 21.5);
+  } finally {
+    restored.close();
+  }
+
+  // Existing restored database must not
+  // be overwritten by a second restore.
+
+  const repeated = spawnSync(process.execPath, args, {
+    encoding: "utf8",
+    timeout: 15000,
+  });
+
+  assert.equal(repeated.status, 1);
+
+  assert.match(repeated.stderr, /Backup destination already exists/);
 });

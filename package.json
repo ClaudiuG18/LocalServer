@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "test": "node --test",
-    "start": "node server.js"
+    "start": "node server.js",
+    "backup": "node scripts/database-backup.js",
+    "restore": "node scripts/database-restore.js"
   },
   "keywords": [],
   "author": "",
