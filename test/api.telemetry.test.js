@@ -84,12 +84,20 @@ async function setup(t) {
       data: await response.json(),
     };
   }
+  async function get(path) {
+    const response = await fetch(`${baseUrl}${path}`);
 
+    return {
+      status: response.status,
+      data: await response.json(),
+    };
+  }
   return {
     db,
     devices,
     telemetry,
     post,
+    get,
     advanceTime: (milliseconds) => {
       now += milliseconds;
     },
@@ -275,4 +283,203 @@ test("History failure prevents partial device registration", async (t) => {
   const status = await post("/api/server", {});
 
   assert.deepEqual(status.data.rooms, []);
+});
+
+// =====================================================
+// HISTORY API HELPERS
+// =====================================================
+
+function historyPath(
+  deviceId,
+  from = START,
+  to = START + 180000,
+  limit = 1440,
+) {
+  const params = new URLSearchParams({
+    deviceId,
+    from,
+    to,
+    limit,
+  });
+
+  return `/api/history?${params}`;
+}
+
+// =====================================================
+// REQUIRED PARAMETERS
+// =====================================================
+
+test("History API rejects missing parameters", async (t) => {
+  const { get } = await setup(t);
+
+  const missingDevice = await get("/api/history");
+
+  assert.equal(missingDevice.status, 400);
+
+  const missingRange = await get("/api/history?deviceId=Test1");
+
+  assert.equal(missingRange.status, 400);
+});
+
+// =====================================================
+// INVALID TIME RANGE
+// =====================================================
+
+test("History API rejects invalid timestamps", async (t) => {
+  const { get } = await setup(t);
+
+  const invalid = await get(historyPath("Test1", "invalid", START + 60000));
+
+  assert.equal(invalid.status, 400);
+
+  const reversed = await get(historyPath("Test1", START + 60000, START));
+
+  assert.equal(reversed.status, 400);
+
+  const duplicate = await get(historyPath("Test1") + `&from=${START}`);
+
+  assert.equal(duplicate.status, 400);
+});
+
+// =====================================================
+// QUERY LIMITS
+// =====================================================
+
+test("History API enforces range and result limits", async (t) => {
+  const { get } = await setup(t);
+
+  const excessiveRange = await get(
+    historyPath("Test1", START, START + 32 * 86400000),
+  );
+
+  assert.equal(excessiveRange.status, 400);
+
+  const excessiveLimit = await get(
+    historyPath("Test1", START, START + 60000, 5001),
+  );
+
+  assert.equal(excessiveLimit.status, 400);
+
+  const zeroLimit = await get(historyPath("Test1", START, START + 60000, 0));
+
+  assert.equal(zeroLimit.status, 400);
+});
+
+// =====================================================
+// UNKNOWN DEVICE
+// =====================================================
+
+test("History API returns 404 for an unknown device", async (t) => {
+  const { get } = await setup(t);
+
+  const result = await get(historyPath("UnknownDevice"));
+
+  assert.equal(result.status, 404);
+  assert.equal(result.data.ok, false);
+});
+
+// =====================================================
+// DEVICE ISOLATION AND TIME RANGE
+// =====================================================
+
+test("History API isolates devices and filters time ranges", async (t) => {
+  const { post, get, advanceTime } = await setup(t);
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      id: "Living",
+      temp: 21,
+    }),
+  );
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      id: "Coridor",
+      temp: 19,
+    }),
+  );
+
+  advanceTime(60000);
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      id: "Living",
+      temp: 22,
+    }),
+  );
+
+  const result = await get(historyPath("Living", START, START + 60000));
+
+  assert.equal(result.status, 200);
+  assert.equal(result.data.count, 1);
+
+  assert.equal(result.data.samples[0].deviceId, "Living");
+
+  assert.equal(result.data.samples[0].temp, 21);
+
+  assert.equal(result.data.hasMore, false);
+  assert.equal(result.data.nextFrom, null);
+});
+
+// =====================================================
+// PAGINATION
+// =====================================================
+
+test("History API supports pagination without duplicates", async (t) => {
+  const { post, get, advanceTime } = await setup(t);
+
+  for (let i = 0; i < 3; i++) {
+    await post(
+      "/api/esp",
+      createTelemetry({
+        temp: 21 + i,
+      }),
+    );
+
+    advanceTime(60000);
+  }
+
+  const first = await get(historyPath("Test1", START, START + 180000, 2));
+
+  assert.equal(first.status, 200);
+  assert.equal(first.data.count, 2);
+  assert.equal(first.data.hasMore, true);
+
+  assert.equal(first.data.nextFrom, START + 60001);
+
+  const second = await get(
+    historyPath("Test1", first.data.nextFrom, START + 180000, 2),
+  );
+
+  assert.equal(second.status, 200);
+  assert.equal(second.data.count, 1);
+  assert.equal(second.data.hasMore, false);
+  assert.equal(second.data.nextFrom, null);
+
+  const temperatures = [...first.data.samples, ...second.data.samples].map(
+    (sample) => sample.temp,
+  );
+
+  assert.deepEqual(temperatures, [21, 22, 23]);
+});
+
+// =====================================================
+// EMPTY HISTORY
+// =====================================================
+
+test("History API returns an empty result for a known device", async (t) => {
+  const { post, get } = await setup(t);
+
+  await post("/api/esp", createTelemetry());
+
+  const result = await get(historyPath("Test1", START + 60000, START + 120000));
+
+  assert.equal(result.status, 200);
+  assert.equal(result.data.count, 0);
+  assert.deepEqual(result.data.samples, []);
+  assert.equal(result.data.hasMore, false);
+  assert.equal(result.data.nextFrom, null);
 });

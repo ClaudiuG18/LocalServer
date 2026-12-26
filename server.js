@@ -9,6 +9,7 @@ const {
 } = require("./src/validation/thermostat.validation");
 
 const { validateTelemetry } = require("./src/validation/telemetry.validation");
+const { validateHistoryQuery } = require("./src/validation/history.validation");
 
 const { withDeviceStatus } = require("./src/services/device.service");
 
@@ -299,6 +300,67 @@ function createApp(db, { clock = Date.now } = {}) {
       cmd,
       commandStatus,
     });
+  });
+
+  // ===================================================
+  // HISTORICAL TELEMETRY
+  // ===================================================
+
+  app.get("/api/history", (req, res) => {
+    const result = validateHistoryQuery(req.query);
+
+    if (!result.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: result.error,
+      });
+    }
+
+    const { deviceId, from, to, limit } = result.value;
+
+    try {
+      const device = deviceRepository.findById(deviceId);
+
+      if (!device) {
+        return res.status(404).json({
+          ok: false,
+          error: "Device not found",
+        });
+      }
+
+      const rows = telemetryRepository.findByDevice(
+        deviceId,
+        from,
+        to,
+        limit + 1,
+      );
+
+      const hasMore = rows.length > limit;
+
+      const samples = rows.slice(0, limit);
+
+      const nextFrom = hasMore
+        ? samples[samples.length - 1].sampledAt + 1
+        : null;
+
+      return res.json({
+        ok: true,
+        deviceId,
+        from,
+        to,
+        count: samples.length,
+        hasMore,
+        nextFrom,
+        samples,
+      });
+    } catch (error) {
+      console.error("History query failed:", error);
+
+      return res.status(503).json({
+        ok: false,
+        error: "History unavailable",
+      });
+    }
   });
 
   return app;
