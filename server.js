@@ -4,7 +4,10 @@ const { CommandRepository } = require("./src/repositories/command.repository");
 
 const { mkdirSync } = require("node:fs");
 const { join, resolve, dirname } = require("node:path");
-
+const {
+  validateCommandHistoryQuery,
+  validateCommandId,
+} = require("./src/validation/command-history.validation");
 const {
   validateControlCommand,
 } = require("./src/validation/thermostat.validation");
@@ -386,6 +389,103 @@ function createApp(db, { clock = Date.now } = {}) {
       });
     }
   });
+  // ===================================================
+  // COMMAND HISTORY
+  // ===================================================
+
+  app.get("/api/commands", (req, res) => {
+    const result = validateCommandHistoryQuery(req.query);
+
+    if (!result.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: result.error,
+      });
+    }
+
+    const { deviceId, limit } = result.value;
+
+    try {
+      const device = deviceRepository.findById(deviceId);
+
+      if (!device) {
+        return res.status(404).json({
+          ok: false,
+          error: "Device not found",
+        });
+      }
+
+      // Refresh expiration state of an active command.
+
+      commandManager.getStatus(deviceId);
+
+      const commands = commandRepository.findByDevice(deviceId, limit);
+
+      return res.json({
+        ok: true,
+        deviceId,
+        count: commands.length,
+        limit,
+        commands,
+      });
+    } catch (error) {
+      console.error("Command history failed:", error);
+
+      return res.status(503).json({
+        ok: false,
+        error: "Command history unavailable",
+      });
+    }
+  });
+
+  // ===================================================
+  // COMMAND DETAILS AND EVENTS
+  // ===================================================
+
+  app.get("/api/commands/:commandId", (req, res) => {
+    const { commandId } = req.params;
+
+    if (!validateCommandId(commandId)) {
+      return res.status(400).json({
+        ok: false,
+        error: "Invalid command ID",
+      });
+    }
+
+    try {
+      let command = commandRepository.findById(commandId);
+
+      if (!command) {
+        return res.status(404).json({
+          ok: false,
+          error: "Command not found",
+        });
+      }
+
+      // Update an expired command if it is still
+      // managed by the current backend session.
+
+      commandManager.getStatus(command.deviceId);
+
+      command = commandRepository.findById(commandId);
+
+      const events = commandRepository.findEvents(commandId);
+
+      return res.json({
+        ok: true,
+        command,
+        events,
+      });
+    } catch (error) {
+      console.error("Command details failed:", error);
+
+      return res.status(503).json({
+        ok: false,
+        error: "Command history unavailable",
+      });
+    }
+  });
+
   app.use((error, req, res, next) => {
     if (error.code !== "COMMAND_STORAGE_UNAVAILABLE" || res.headersSent) {
       return next(error);

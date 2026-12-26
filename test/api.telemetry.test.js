@@ -780,3 +780,240 @@ test("API persists conflict and expiration events", async (t) => {
 
   assert.equal(repository.findEvents(secondId).at(-1).eventType, "expired");
 });
+
+// =====================================================
+// COMMAND HISTORY - INVALID PARAMETERS
+// =====================================================
+
+test("Command history API rejects invalid parameters", async (t) => {
+  const { get } = await setup(t);
+
+  const paths = [
+    "/api/commands",
+
+    "/api/commands?deviceId=Test1&limit=0",
+
+    "/api/commands?deviceId=Test1&limit=1001",
+
+    "/api/commands?deviceId=Test1&limit=abc",
+
+    "/api/commands?deviceId=Test1&limit=5&limit=10",
+  ];
+
+  for (const path of paths) {
+    const result = await get(path);
+
+    assert.equal(result.status, 400);
+    assert.equal(result.data.ok, false);
+  }
+});
+
+// =====================================================
+// UNKNOWN DEVICE OR COMMAND
+// =====================================================
+
+test("Command history API rejects unknown devices and commands", async (t) => {
+  const { get } = await setup(t);
+
+  const device = await get("/api/commands?deviceId=UnknownDevice");
+
+  assert.equal(device.status, 404);
+
+  const command = await get("/api/commands/unknown-command");
+
+  assert.equal(command.status, 404);
+
+  const invalid = await get("/api/commands/%20");
+
+  assert.equal(invalid.status, 400);
+});
+
+// =====================================================
+// EMPTY COMMAND HISTORY
+// =====================================================
+
+test("Command history API returns empty history for a new device", async (t) => {
+  const { post, get } = await setup(t);
+
+  await post("/api/esp", createTelemetry());
+
+  const result = await get("/api/commands?deviceId=Test1");
+
+  assert.equal(result.status, 200);
+  assert.equal(result.data.count, 0);
+  assert.deepEqual(result.data.commands, []);
+});
+
+// =====================================================
+// DEVICE ISOLATION AND RESULT LIMIT
+// =====================================================
+
+test("Command history API isolates devices and limits results", async (t) => {
+  const { post, get, advanceTime } = await setup(t);
+
+  await post("/api/esp", createTelemetry());
+
+  const first = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 24 },
+  });
+
+  assert.equal(first.status, 200);
+
+  const firstId = first.data.commandStatus.commandId;
+
+  await post("/api/esp", createTelemetry());
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      setpoint: 24,
+      settingsRevision: 1,
+
+      ack: {
+        commandId: firstId,
+        status: "applied",
+        settingsPersisted: true,
+      },
+    }),
+  );
+
+  advanceTime(1000);
+
+  const second = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  assert.equal(second.status, 200);
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      id: "Living",
+    }),
+  );
+
+  const other = await post("/api/server", {
+    id: "Living",
+    cmd: { setpoint: 23 },
+  });
+
+  assert.equal(other.status, 200);
+
+  const limited = await get("/api/commands?deviceId=Test1&limit=1");
+
+  assert.equal(limited.status, 200);
+  assert.equal(limited.data.count, 1);
+
+  assert.equal(
+    limited.data.commands[0].commandId,
+    second.data.commandStatus.commandId,
+  );
+
+  const all = await get("/api/commands?deviceId=Test1");
+
+  assert.equal(all.data.count, 2);
+
+  assert.ok(all.data.commands.every((command) => command.deviceId === "Test1"));
+});
+
+// =====================================================
+// COMMAND DETAILS
+// =====================================================
+
+test("Command details API returns command and lifecycle events", async (t) => {
+  const { post, get } = await setup(t);
+
+  await post("/api/esp", createTelemetry());
+
+  const queued = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  const commandId = queued.data.commandStatus.commandId;
+
+  await post("/api/esp", createTelemetry());
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      setpoint: 25,
+      settingsRevision: 1,
+
+      ack: {
+        commandId,
+        status: "applied",
+        settingsPersisted: false,
+      },
+    }),
+  );
+
+  const result = await get(`/api/commands/${commandId}`);
+
+  assert.equal(result.status, 200);
+
+  assert.equal(result.data.command.status, "applied");
+
+  assert.equal(result.data.command.settingsPersisted, false);
+
+  assert.equal(result.data.command.values.setpoint, 25);
+
+  assert.deepEqual(
+    result.data.events.map((event) => event.eventType),
+    ["queued", "sent", "acknowledged"],
+  );
+});
+
+// =====================================================
+// EXPIRATION DURING HISTORY QUERY
+// =====================================================
+
+test("Command history queries refresh expired command state", async (t) => {
+  const { post, get, advanceTime } = await setup(t);
+
+  await post("/api/esp", createTelemetry());
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      id: "Living",
+    }),
+  );
+
+  const first = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  const second = await post("/api/server", {
+    id: "Living",
+    cmd: { setpoint: 26 },
+  });
+
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+
+  advanceTime(60000);
+
+  // Check expiration through command list.
+
+  const list = await get("/api/commands?deviceId=Test1");
+
+  assert.equal(list.status, 200);
+
+  assert.equal(list.data.commands[0].status, "expired");
+
+  // Check expiration through command details.
+
+  const details = await get(
+    `/api/commands/${second.data.commandStatus.commandId}`,
+  );
+
+  assert.equal(details.status, 200);
+
+  assert.equal(details.data.command.status, "expired");
+
+  assert.equal(details.data.events.at(-1).eventType, "expired");
+});
