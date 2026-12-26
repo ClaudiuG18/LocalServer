@@ -214,3 +214,101 @@ test("Invalid JSON is rejected", async () => {
 
   assert.equal(response.status, 400);
 });
+
+// =====================================================
+// TC-API-08
+// =====================================================
+
+test("Website rejects out-of-range setpoint", async () => {
+  const result = await post("/api/server", {
+    id: "Test-InvalidSetpoint",
+    cmd: {
+      setpoint: 35,
+    },
+  });
+
+  assert.equal(result.status, 400);
+  assert.equal(result.data.ok, false);
+});
+
+// =====================================================
+// TC-API-09
+// =====================================================
+
+test("Website rejects out-of-range calibration", async () => {
+  const result = await post("/api/server", {
+    id: "Test-InvalidCalibration",
+    cmd: {
+      calibTemp: -21,
+    },
+  });
+
+  assert.equal(result.status, 400);
+  assert.equal(result.data.ok, false);
+});
+
+// =====================================================
+// TC-API-10
+// =====================================================
+
+test("Invalid command does not overwrite pending command", async () => {
+  const id = "Test-AtomicCommand";
+
+  await post("/api/esp", createTelemetry(id));
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 24,
+    },
+  });
+
+  const invalid = await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 29,
+      calibTemp: 21,
+    },
+  });
+
+  assert.equal(invalid.status, 400);
+
+  const esp = await post("/api/esp", createTelemetry(id));
+
+  assert.equal(esp.data.cmd.setpoint, 24);
+  assert.equal(esp.data.cmd.calibTemp, -4);
+});
+
+// =====================================================
+// TC-API-11
+// =====================================================
+
+test("Website normalizes numeric strings", async () => {
+  const result = await post("/api/server", {
+    id: "Test-NumericString",
+    cmd: {
+      setpoint: "23.5",
+      calibTemp: "-2.5",
+    },
+  });
+
+  assert.equal(result.status, 200);
+
+  assert.deepEqual(result.data.cmd, {
+    setpoint: 23.5,
+    calibTemp: -2.5,
+  });
+});
+
+// =====================================================
+// TC-API-12
+// =====================================================
+
+test("Website supports empty command polling", async () => {
+  const result = await post("/api/server", {
+    cmd: {},
+  });
+
+  assert.equal(result.status, 200);
+  assert.ok(Array.isArray(result.data.rooms));
+});

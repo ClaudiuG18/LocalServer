@@ -1,7 +1,10 @@
 const express = require("express");
 const cors = require("cors");
-
 const app = express();
+
+const {
+  validateControlCommand,
+} = require("./src/validation/thermostat.validation");
 
 app.use(cors());
 app.use(express.json());
@@ -11,11 +14,11 @@ app.use(express.json());
 // =====================================================
 
 // Ultimele date raportate de fiecare ESP
-let dataStore = {};
+let dataStore = Object.create(null);
 
 // Comenzi trimise de website către ESP
 // Comanda este ștearsă după ce este livrată ESP-ului.
-let cmdStore = {};
+let cmdStore = Object.create(null);
 
 // =====================================================
 // TEST
@@ -139,62 +142,60 @@ app.post("/api/esp", (req, res) => {
 // WEBSITE → SERVER
 // =====================================================
 
+// =====================================================
+// WEBSITE → SERVER
+// =====================================================
+
 app.post("/api/server", (req, res) => {
   const { id, cmd: incomingCmd } = req.body || {};
 
-  // ---------------------------------------------------
-  // WEBSITE TRIMITE O COMANDĂ
-  // ---------------------------------------------------
+  // Detect read-only polling requests.
 
-  if (incomingCmd && id) {
-    // -----------------------------------------------
-    // SETPOINT
-    // -----------------------------------------------
+  const isEmptyCommand =
+    incomingCmd !== null &&
+    typeof incomingCmd === "object" &&
+    !Array.isArray(incomingCmd) &&
+    Object.keys(incomingCmd).length === 0;
 
-    if (incomingCmd.setpoint !== undefined) {
-      const value = Number(incomingCmd.setpoint);
+  const hasCommand =
+    incomingCmd !== undefined && incomingCmd !== null && !isEmptyCommand;
 
-      if (Number.isFinite(value)) {
-        cmdStore[id] = {
-          ...(cmdStore[id] || {}),
-          setpoint: value,
-        };
-      }
+  // ===================================================
+  // VALIDATE COMMAND
+  // ===================================================
+
+  if (hasCommand) {
+    if (typeof id !== "string" || id.trim().length === 0 || id.length > 64) {
+      return res.status(400).json({
+        ok: false,
+        error: "Invalid device ID",
+      });
     }
 
-    // -----------------------------------------------
-    // CALIBRATION
-    // -----------------------------------------------
+    const result = validateControlCommand(incomingCmd);
 
-    if (incomingCmd.calibTemp !== undefined) {
-      const value = Number(incomingCmd.calibTemp);
-
-      if (Number.isFinite(value)) {
-        cmdStore[id] = {
-          ...(cmdStore[id] || {}),
-          calibTemp: value,
-        };
-      }
+    if (!result.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: result.error,
+      });
     }
+
+    // Store only validated parameters.
+
+    cmdStore[id] = {
+      ...(cmdStore[id] || {}),
+      ...result.value,
+    };
 
     console.log(`Command for ${id}:`, cmdStore[id]);
   }
 
-  // ---------------------------------------------------
-  // ROOMS
-  // ---------------------------------------------------
+  // ===================================================
+  // RESPONSE
+  // ===================================================
 
   const rooms = Object.values(dataStore);
-
-  console.log("Rooms trimise la app:", JSON.stringify(rooms));
-
-  console.log("dataStore:", JSON.stringify(dataStore));
-
-  console.log("Rooms:", rooms.length);
-
-  // ---------------------------------------------------
-  // RESPONSE → WEBSITE
-  // ---------------------------------------------------
 
   res.json({
     rooms,
