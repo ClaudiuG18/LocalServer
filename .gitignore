@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Environment configuration
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Testing
+coverage/
+
+# Operating system
+.DS_Store
+Thumbs.db
