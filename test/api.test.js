@@ -1,7 +1,12 @@
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 
-const app = require("../server");
+const { createApp } = require("../server");
+
+const { openDatabase } = require("../src/database/database");
+
+const db = openDatabase(":memory:");
+const app = createApp(db);
 
 // =====================================================
 // TEST SERVER
@@ -20,14 +25,18 @@ before(async () => {
 });
 
 after(async () => {
-  if (!server) return;
-
-  await new Promise((resolve, reject) => {
-    server.close((error) => {
-      if (error) reject(error);
-      else resolve();
-    });
-  });
+  try {
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+  } finally {
+    db.close();
+  }
 });
 
 // =====================================================

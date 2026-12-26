@@ -1,171 +1,72 @@
 const express = require("express");
 const cors = require("cors");
-const app = express();
+
+const { mkdirSync } = require("node:fs");
+const { join, resolve, dirname } = require("node:path");
+
 const {
   validateControlCommand,
 } = require("./src/validation/thermostat.validation");
+
 const { validateTelemetry } = require("./src/validation/telemetry.validation");
+
 const { withDeviceStatus } = require("./src/services/device.service");
+
 const { CommandManager } = require("./src/services/command.service");
 
-const commandManager = new CommandManager();
-app.use(cors());
-app.use(express.json());
+const { openDatabase } = require("./src/database/database");
+
+const { DeviceRepository } = require("./src/repositories/device.repository");
 
 // =====================================================
-// DATA
+// APPLICATION FACTORY
 // =====================================================
 
-// Ultimele date raportate de fiecare ESP
-let dataStore = Object.create(null);
+function createApp(db) {
+  const app = express();
 
-// Comenzi trimise de website către ESP
-// Comanda este ștearsă după ce este livrată ESP-ului.
-let cmdStore = Object.create(null);
+  const deviceRepository = new DeviceRepository(db);
+  const commandManager = new CommandManager();
 
-// =====================================================
-// TEST
-// =====================================================
+  const cmdStore = Object.create(null);
 
-app.get("/api", (req, res) => {
-  res.json({
-    app: "merge",
-  });
-});
+  // Devices must report fresh telemetry after
+  // every backend restart.
 
-// =====================================================
-// ESP → SERVER
-// =====================================================
+  const seenSinceStartup = new Set();
 
-// =====================================================
-// ESP → SERVER
-// =====================================================
+  app.use(cors());
+  app.use(express.json());
 
-app.post("/api/esp", (req, res) => {
-  const result = validateTelemetry(req.body);
+  // ===================================================
+  // DEVICE STATUS
+  // ===================================================
 
-  if (!result.ok) {
-    return res.status(400).json({
-      ok: false,
-      error: result.error,
+  function getCurrentDeviceStatus(device, now = Date.now()) {
+    const status = withDeviceStatus(device, now);
+
+    return {
+      ...status,
+      online: seenSinceStartup.has(device.id) && status.online,
+    };
+  }
+
+  // ===================================================
+  // SERVER STATUS
+  // ===================================================
+
+  app.get("/api", (req, res) => {
+    res.json({
+      app: "merge",
     });
-  }
-
-  const telemetry = result.value;
-
-  const { id, setpoint, calibTemp } = telemetry;
-
-  // ===================================================
-  // STORE REPORTED DEVICE STATE
-  // ===================================================
-
-  const previous = dataStore[id];
-
-  dataStore[id] = {
-    ...telemetry,
-    lastUpdate: Date.now(),
-  };
-
-  // Log initialization and sensor status changes only.
-
-  if (!previous) {
-    console.log(`Device registered: ${id}`);
-  } else if (previous.sensorStatus !== telemetry.sensorStatus) {
-    console.log(`${id}: Sensor status changed to ${telemetry.sensorStatus}`);
-  }
-  // ===================================================
-  // PROTOCOL VERSION 2
-  // ===================================================
-
-  if (telemetry.protocolVersion === 2) {
-    // Do not carry outdated legacy commands into the
-    // new protocol.
-
-    delete cmdStore[id];
-
-    // Process acknowledgement before selecting the
-    // next command.
-
-    if (req.body.ack) {
-      commandManager.acknowledge(telemetry, req.body.ack);
-    }
-
-    const command = commandManager.nextForDevice(telemetry);
-
-    return res.json({
-      ok: true,
-      protocolVersion: 2,
-      command,
-    });
-  }
-  // ===================================================
-  // LEGACY COMMAND HANDLING
-  // ===================================================
-
-  const espCmd = cmdStore[id] || {};
-
-  const commandSetpoint = espCmd.setpoint ?? setpoint;
-
-  const commandCalibTemp = espCmd.calibTemp ?? calibTemp;
-
-  const hadCommand = Object.keys(espCmd).length > 0;
-
-  if (hadCommand) {
-    delete cmdStore[id];
-
-    console.log(`Legacy command included in response for ${id}`);
-  }
-
-  // ===================================================
-  // RESPONSE
-  // ===================================================
-
-  res.json({
-    ok: true,
-
-    cmd: {
-      setpoint: commandSetpoint,
-      calibTemp: commandCalibTemp,
-    },
   });
-});
-
-// =====================================================
-// WEBSITE → SERVER
-// =====================================================
-
-// =====================================================
-// WEBSITE → SERVER
-// =====================================================
-// =====================================================
-// WEBSITE → SERVER
-// =====================================================
-
-app.post("/api/server", (req, res) => {
-  const { id, cmd: incomingCmd } = req.body || {};
-
-  const isEmptyCommand =
-    incomingCmd !== null &&
-    typeof incomingCmd === "object" &&
-    !Array.isArray(incomingCmd) &&
-    Object.keys(incomingCmd).length === 0;
-
-  const hasCommand =
-    incomingCmd !== undefined && incomingCmd !== null && !isEmptyCommand;
 
   // ===================================================
-  // VALIDATE AND QUEUE COMMAND
+  // ESP -> SERVER
   // ===================================================
 
-  if (hasCommand) {
-    if (typeof id !== "string" || id.trim().length === 0 || id.length > 64) {
-      return res.status(400).json({
-        ok: false,
-        error: "Invalid device ID",
-      });
-    }
-
-    const result = validateControlCommand(incomingCmd);
+  app.post("/api/esp", (req, res) => {
+    const result = validateTelemetry(req.body);
 
     if (!result.ok) {
       return res.status(400).json({
@@ -174,90 +75,268 @@ app.post("/api/server", (req, res) => {
       });
     }
 
-    const device = dataStore[id];
+    const telemetry = result.value;
 
-    if (device?.protocolVersion === 2) {
-      const queued = commandManager.queue(device, result.value);
+    const { id, setpoint, calibTemp } = telemetry;
 
-      if (!queued.ok) {
-        return res.status(409).json({
+    // =================================================
+    // PERSIST DEVICE STATE
+    // =================================================
+
+    let previous;
+
+    try {
+      previous = deviceRepository.findById(id);
+
+      deviceRepository.upsert({
+        ...telemetry,
+        lastUpdate: Date.now(),
+      });
+    } catch (error) {
+      console.error("Device storage failed:", error);
+
+      return res.status(503).json({
+        ok: false,
+        error: "Device storage unavailable",
+      });
+    }
+
+    seenSinceStartup.add(id);
+
+    if (!previous) {
+      console.log(`Device registered: ${id}`);
+    } else if (previous.sensorStatus !== telemetry.sensorStatus) {
+      console.log(`${id}: Sensor status changed to ${telemetry.sensorStatus}`);
+    }
+
+    // =================================================
+    // PROTOCOL VERSION 2
+    // =================================================
+
+    if (telemetry.protocolVersion === 2) {
+      delete cmdStore[id];
+
+      if (req.body.ack) {
+        commandManager.acknowledge(telemetry, req.body.ack);
+      }
+
+      const command = commandManager.nextForDevice(telemetry);
+
+      return res.json({
+        ok: true,
+        protocolVersion: 2,
+        command,
+      });
+    }
+
+    // =================================================
+    // LEGACY PROTOCOL
+    // =================================================
+
+    const espCmd = cmdStore[id] || {};
+
+    const commandSetpoint = espCmd.setpoint ?? setpoint;
+
+    const commandCalibTemp = espCmd.calibTemp ?? calibTemp;
+
+    const hadCommand = Object.keys(espCmd).length > 0;
+
+    if (hadCommand) {
+      delete cmdStore[id];
+
+      console.log(`Legacy command included in response for ${id}`);
+    }
+
+    res.json({
+      ok: true,
+
+      cmd: {
+        setpoint: commandSetpoint,
+        calibTemp: commandCalibTemp,
+      },
+    });
+  });
+
+  // ===================================================
+  // WEBSITE -> SERVER
+  // ===================================================
+
+  app.post("/api/server", (req, res) => {
+    const { id, cmd: incomingCmd } = req.body || {};
+
+    const isEmptyCommand =
+      incomingCmd !== null &&
+      typeof incomingCmd === "object" &&
+      !Array.isArray(incomingCmd) &&
+      Object.keys(incomingCmd).length === 0;
+
+    const hasCommand =
+      incomingCmd !== undefined && incomingCmd !== null && !isEmptyCommand;
+
+    // =================================================
+    // VALIDATE AND QUEUE COMMAND
+    // =================================================
+
+    if (hasCommand) {
+      if (typeof id !== "string" || id.trim().length === 0 || id.length > 64) {
+        return res.status(400).json({
           ok: false,
-          error: queued.error,
+          error: "Invalid device ID",
         });
       }
 
-      console.log(`Command queued for ${id}:`, queued.command.commandId);
-    } else {
-      // Legacy protocol
+      const result = validateControlCommand(incomingCmd);
 
-      cmdStore[id] = {
-        ...(cmdStore[id] || {}),
-        ...result.value,
-      };
+      if (!result.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: result.error,
+        });
+      }
+
+      const device = deviceRepository.findById(id);
+
+      // Do not trust persisted device sessions
+      // before receiving new telemetry.
+
+      if (device && !seenSinceStartup.has(id)) {
+        return res.status(409).json({
+          ok: false,
+          error: "Device offline",
+        });
+      }
+
+      if (device?.protocolVersion === 2) {
+        const queued = commandManager.queue(device, result.value);
+
+        if (!queued.ok) {
+          return res.status(409).json({
+            ok: false,
+            error: queued.error,
+          });
+        }
+
+        console.log(`Command queued for ${id}:`, queued.command.commandId);
+      } else {
+        // Legacy command handling
+
+        cmdStore[id] = {
+          ...(cmdStore[id] || {}),
+          ...result.value,
+        };
+      }
     }
-  }
 
-  // ===================================================
-  // DEVICE STATUS
-  // ===================================================
+    // =================================================
+    // DEVICE STATUS
+    // =================================================
 
-  const now = Date.now();
+    const now = Date.now();
 
-  const rooms = Object.values(dataStore).map((device) => ({
-    ...withDeviceStatus(device, now),
+    const rooms = deviceRepository.findAll().map((device) => ({
+      ...getCurrentDeviceStatus(device, now),
 
-    commandStatus:
-      device.protocolVersion === 2 ? commandManager.getStatus(device.id) : null,
-  }));
+      commandStatus:
+        device.protocolVersion === 2
+          ? commandManager.getStatus(device.id)
+          : null,
+    }));
 
-  // ===================================================
-  // COMMAND STATUS
-  // ===================================================
+    // =================================================
+    // COMMAND STATUS
+    // =================================================
 
-  const device = id ? dataStore[id] : null;
+    const requestedId = typeof id === "string" ? id : null;
 
-  const commandStatus =
-    device?.protocolVersion === 2 ? commandManager.getStatus(id) : null;
+    const device = requestedId ? deviceRepository.findById(requestedId) : null;
 
-  const activeCommand =
-    commandStatus &&
-    (commandStatus.status === "pending" || commandStatus.status === "sent");
+    const commandStatus =
+      device?.protocolVersion === 2
+        ? commandManager.getStatus(requestedId)
+        : null;
 
-  const cmd =
-    device?.protocolVersion === 2
-      ? activeCommand
-        ? commandStatus.values
-        : {}
-      : id
-        ? cmdStore[id] || {}
-        : {};
+    const activeCommand =
+      commandStatus &&
+      (commandStatus.status === "pending" || commandStatus.status === "sent");
 
-  // ===================================================
-  // RESPONSE
-  // ===================================================
+    const cmd =
+      device?.protocolVersion === 2
+        ? activeCommand
+          ? commandStatus.values
+          : {}
+        : requestedId
+          ? cmdStore[requestedId] || {}
+          : {};
 
-  res.json({
-    rooms,
-    cmd,
-    commandStatus,
+    res.json({
+      rooms,
+      cmd,
+      commandStatus,
+    });
   });
-});
+
+  return app;
+}
 
 // =====================================================
-// START SERVER
-// =====================================================
-
-// =====================================================
-// START SERVER
+// PRODUCTION / DEVELOPMENT STARTUP
 // =====================================================
 
 if (require.main === module) {
   const port = Number(process.env.PORT || 8787);
   const host = process.env.HOST || "0.0.0.0";
 
-  app.listen(port, host, () => {
-    console.log(`Server running on ${host}:${port}`);
+  const databasePath = resolve(
+    process.env.DB_PATH || join(__dirname, "data", "thermostat.db"),
+  );
+
+  mkdirSync(dirname(databasePath), {
+    recursive: true,
   });
+
+  const db = openDatabase(databasePath);
+  const app = createApp(db);
+
+  const server = app.listen(port, host, () => {
+    console.log(`Server running on ${host}:${port}`);
+    console.log(`SQLite database: ${databasePath}`);
+  });
+
+  server.on("error", (error) => {
+    console.error("Server error:", error);
+    process.exitCode = 1;
+    db.close();
+  });
+
+  // ===================================================
+  // GRACEFUL SHUTDOWN
+  // ===================================================
+
+  let stopping = false;
+
+  function shutdown() {
+    if (stopping) return;
+
+    stopping = true;
+
+    console.log("Shutting down server...");
+
+    server.close((error) => {
+      db.close();
+
+      if (error) {
+        console.error(error);
+        process.exitCode = 1;
+      }
+
+      console.log("Database connection closed.");
+    });
+  }
+
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
-module.exports = app;
+module.exports = {
+  createApp,
+};
