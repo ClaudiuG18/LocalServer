@@ -110,7 +110,7 @@ test("Database schema is initialized correctly", (t) => {
 
   assert.deepEqual(
     tables.map((table) => table.name),
-    ["devices", "telemetry_history"],
+    ["command_events", "commands", "devices", "telemetry_history"],
   );
 
   const version = db.prepare("PRAGMA user_version").get();
@@ -262,4 +262,149 @@ test("Unsupported database schema is rejected", (t) => {
     () => openDatabase(filename),
     /Unsupported database schema version/,
   );
+});
+
+// =====================================================
+// SCHEMA V1 -> V2 MIGRATION
+// =====================================================
+
+test("Schema v2 migration preserves existing device and telemetry data", (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  const oldDb = openDatabase(filename);
+
+  try {
+    insertDevice(oldDb);
+    insertTelemetry(oldDb);
+
+    // Reconstruct the v1 schema for testing.
+
+    oldDb.exec(`
+        DROP TABLE command_events;
+        DROP TABLE commands;
+        PRAGMA user_version = 1;
+      `);
+  } finally {
+    oldDb.close();
+  }
+
+  const migratedDb = openDatabase(filename);
+
+  try {
+    const version = migratedDb.prepare("PRAGMA user_version").get();
+
+    assert.equal(version.user_version, 2);
+
+    const device = migratedDb
+      .prepare(
+        `
+        SELECT * FROM devices
+        WHERE id = 'Test1'
+      `,
+      )
+      .get();
+
+    assert.equal(device.id, "Test1");
+
+    const telemetry = migratedDb
+      .prepare(
+        `
+        SELECT * FROM telemetry_history
+        WHERE device_id = 'Test1'
+      `,
+      )
+      .get();
+
+    assert.equal(telemetry.temp, 21.5);
+
+    const commands = migratedDb
+      .prepare(
+        `
+        SELECT COUNT(*) AS count
+        FROM commands
+      `,
+      )
+      .get();
+
+    assert.equal(commands.count, 0);
+
+    const events = migratedDb
+      .prepare(
+        `
+        SELECT COUNT(*) AS count
+        FROM command_events
+      `,
+      )
+      .get();
+
+    assert.equal(events.count, 0);
+  } finally {
+    migratedDb.close();
+  }
+});
+
+// =====================================================
+// MIGRATION ROLLBACK
+// =====================================================
+
+test("Failed migration rolls back schema changes", (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  const oldDb = openDatabase(filename);
+
+  try {
+    oldDb.exec(`
+        DROP TABLE command_events;
+        DROP TABLE commands;
+
+        CREATE TABLE command_events (
+          invalid_column TEXT
+        );
+
+        PRAGMA user_version = 1;
+      `);
+
+    insertDevice(oldDb);
+  } finally {
+    oldDb.close();
+  }
+
+  // Migration fails because command_events
+  // already exists.
+
+  assert.throws(() => openDatabase(filename), /already exists/i);
+
+  const checkDb = new DatabaseSync(filename);
+
+  try {
+    const version = checkDb.prepare("PRAGMA user_version").get();
+
+    assert.equal(version.user_version, 1);
+
+    const commands = checkDb
+      .prepare(
+        `
+        SELECT name
+        FROM sqlite_master
+        WHERE type = 'table'
+        AND name = 'commands'
+      `,
+      )
+      .get();
+
+    assert.equal(commands, undefined);
+
+    const device = checkDb
+      .prepare(
+        `
+        SELECT id FROM devices
+        WHERE id = 'Test1'
+      `,
+      )
+      .get();
+
+    assert.equal(device.id, "Test1");
+  } finally {
+    checkDb.close();
+  }
 });

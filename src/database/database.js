@@ -1,6 +1,6 @@
 const { DatabaseSync } = require("node:sqlite");
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 function migrateDatabase(db) {
   db.exec("BEGIN IMMEDIATE");
@@ -52,6 +52,96 @@ function migrateDatabase(db) {
           ON telemetry_history(device_id, sampled_at);
 
         PRAGMA user_version = 1;
+      `);
+    }
+
+    // =================================================
+    // SCHEMA MIGRATION V2 - COMMAND HISTORY
+    // =================================================
+
+    if (version < 2) {
+      db.exec(`
+        CREATE TABLE commands (
+          command_id TEXT PRIMARY KEY NOT NULL,
+          device_id TEXT NOT NULL,
+
+          values_json TEXT NOT NULL
+            CHECK(json_valid(values_json)),
+
+          expected_boot_id TEXT NOT NULL,
+
+          expected_revision INTEGER NOT NULL
+            CHECK(expected_revision BETWEEN 0 AND 4294967295),
+
+          status TEXT NOT NULL CHECK(
+            status IN (
+              'pending',
+              'sent',
+              'applied',
+              'rejected',
+              'cancelled',
+              'expired',
+              'unconfirmed'
+            )
+          ),
+
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+
+          sent_at INTEGER,
+          completed_at INTEGER,
+
+          attempts INTEGER NOT NULL DEFAULT 0
+            CHECK(attempts >= 0),
+
+          settings_persisted INTEGER
+            CHECK(settings_persisted IN (0, 1)),
+
+          reason TEXT,
+
+          FOREIGN KEY(device_id)
+            REFERENCES devices(id)
+        ) STRICT;
+
+        CREATE TABLE command_events (
+          event_id INTEGER PRIMARY KEY,
+
+          command_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+
+          status TEXT NOT NULL CHECK(
+            status IN (
+              'pending',
+              'sent',
+              'applied',
+              'rejected',
+              'cancelled',
+              'expired',
+              'unconfirmed'
+            )
+          ),
+
+          occurred_at INTEGER NOT NULL,
+
+          attempts INTEGER NOT NULL
+            CHECK(attempts >= 0),
+
+          settings_persisted INTEGER
+            CHECK(settings_persisted IN (0, 1)),
+
+          reason TEXT,
+
+          FOREIGN KEY(command_id)
+            REFERENCES commands(command_id)
+        ) STRICT;
+
+        CREATE INDEX idx_commands_device_time
+          ON commands(device_id, created_at);
+
+        CREATE INDEX idx_command_events_command
+          ON command_events(command_id, event_id);
+
+        PRAGMA user_version = 2;
       `);
     }
 
