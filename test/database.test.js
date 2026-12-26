@@ -110,7 +110,13 @@ test("Database schema is initialized correctly", (t) => {
 
   assert.deepEqual(
     tables.map((table) => table.name),
-    ["command_events", "commands", "devices", "telemetry_history"],
+    [
+      "command_events",
+      "commands",
+      "devices",
+      "telemetry_daily",
+      "telemetry_history",
+    ],
   );
 
   const version = db.prepare("PRAGMA user_version").get();
@@ -280,6 +286,7 @@ test("Schema v2 migration preserves existing device and telemetry data", (t) => 
     // Reconstruct the v1 schema for testing.
 
     oldDb.exec(`
+      DROP TABLE telemetry_daily;
         DROP TABLE command_events;
         DROP TABLE commands;
         PRAGMA user_version = 1;
@@ -293,7 +300,7 @@ test("Schema v2 migration preserves existing device and telemetry data", (t) => 
   try {
     const version = migratedDb.prepare("PRAGMA user_version").get();
 
-    assert.equal(version.user_version, 2);
+    assert.equal(version.user_version, SCHEMA_VERSION);
 
     const device = migratedDb
       .prepare(
@@ -354,6 +361,7 @@ test("Failed migration rolls back schema changes", (t) => {
 
   try {
     oldDb.exec(`
+      DROP TABLE telemetry_daily;
         DROP TABLE command_events;
         DROP TABLE commands;
 
@@ -406,5 +414,120 @@ test("Failed migration rolls back schema changes", (t) => {
     assert.equal(device.id, "Test1");
   } finally {
     checkDb.close();
+  }
+});
+
+// =====================================================
+// SCHEMA V2 -> V3 MIGRATION
+// =====================================================
+
+test("Schema v3 migration preserves telemetry and command history", (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  const oldDb = openDatabase(filename);
+
+  try {
+    insertDevice(oldDb);
+    insertTelemetry(oldDb);
+
+    oldDb.exec(`
+        INSERT INTO commands (
+          command_id,
+          device_id,
+          values_json,
+          expected_boot_id,
+          expected_revision,
+          status,
+          created_at,
+          expires_at,
+          attempts
+        )
+        VALUES (
+          'command-v2',
+          'Test1',
+          '{"setpoint":25}',
+          'boot-1',
+          0,
+          'pending',
+          1000,
+          61000,
+          0
+        );
+
+        INSERT INTO command_events (
+          command_id,
+          event_type,
+          status,
+          occurred_at,
+          attempts
+        )
+        VALUES (
+          'command-v2',
+          'queued',
+          'pending',
+          1000,
+          0
+        );
+
+        DROP TABLE telemetry_daily;
+
+        PRAGMA user_version = 2;
+      `);
+  } finally {
+    oldDb.close();
+  }
+
+  const migratedDb = openDatabase(filename);
+
+  try {
+    const version = migratedDb.prepare("PRAGMA user_version").get();
+
+    assert.equal(version.user_version, SCHEMA_VERSION);
+
+    const telemetry = migratedDb
+      .prepare(
+        `
+        SELECT temp FROM telemetry_history
+        WHERE device_id = 'Test1'
+      `,
+      )
+      .get();
+
+    assert.equal(telemetry.temp, 21.5);
+
+    const command = migratedDb
+      .prepare(
+        `
+        SELECT status FROM commands
+        WHERE command_id = 'command-v2'
+      `,
+      )
+      .get();
+
+    assert.equal(command.status, "pending");
+
+    const event = migratedDb
+      .prepare(
+        `
+        SELECT event_type FROM command_events
+        WHERE command_id = 'command-v2'
+      `,
+      )
+      .get();
+
+    assert.equal(event.event_type, "queued");
+
+    const daily = migratedDb
+      .prepare(
+        `
+        SELECT COUNT(*) AS count
+        FROM telemetry_daily
+      `,
+      )
+      .get();
+
+    assert.equal(daily.count, 0);
+  } finally {
+    migratedDb.close();
   }
 });

@@ -1,6 +1,6 @@
 const { DatabaseSync } = require("node:sqlite");
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 function migrateDatabase(db) {
   db.exec("BEGIN IMMEDIATE");
@@ -142,6 +142,55 @@ function migrateDatabase(db) {
           ON command_events(command_id, event_id);
 
         PRAGMA user_version = 2;
+      `);
+    }
+
+    // =================================================
+    // SCHEMA MIGRATION V3 - DAILY STATISTICS
+    // =================================================
+
+    if (version < 3) {
+      db.exec(`
+        CREATE TABLE telemetry_daily (
+          device_id TEXT NOT NULL,
+
+          day_start INTEGER NOT NULL
+            CHECK(
+              day_start >= 0
+              AND day_start % 86400000 = 0
+            ),
+
+          sample_count INTEGER NOT NULL
+            CHECK(sample_count > 0),
+
+          temp_count INTEGER NOT NULL
+            CHECK(
+              temp_count >= 0
+              AND temp_count <= sample_count
+            ),
+
+          temp_min REAL,
+          temp_max REAL,
+          temp_sum REAL NOT NULL,
+
+          humidity_count INTEGER NOT NULL
+            CHECK(
+              humidity_count >= 0
+              AND humidity_count <= sample_count
+            ),
+
+          humidity_min REAL,
+          humidity_max REAL,
+          humidity_sum REAL NOT NULL,
+
+          PRIMARY KEY(device_id, day_start),
+
+          FOREIGN KEY(device_id)
+            REFERENCES devices(id)
+
+        ) STRICT;
+
+        PRAGMA user_version = 3;
       `);
     }
 

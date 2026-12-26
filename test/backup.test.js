@@ -68,7 +68,7 @@ test("Backup preserves data while source database is open", async (t) => {
   const result = await backupDatabase(source, destination);
 
   assert.equal(result.integrity, "ok");
-  assert.equal(result.schemaVersion, 2);
+  assert.equal(result.schemaVersion, 3);
   assert.ok(result.sizeBytes > 0);
   assert.ok(existsSync(destination));
 
