@@ -107,6 +107,7 @@ function validateControlCommand(command) {
 // =====================================================
 
 module.exports = {
+  normalizeNumber,
   validateControlCommand,
   MIN_SETPOINT,
   MAX_SETPOINT,

@@ -312,3 +312,135 @@ test("Website supports empty command polling", async () => {
   assert.equal(result.status, 200);
   assert.ok(Array.isArray(result.data.rooms));
 });
+// =====================================================
+// TC-API-13
+// =====================================================
+
+test("Website receives firmware and device diagnostics", async () => {
+  const id = "Test-Diagnostics";
+
+  await post(
+    "/api/esp",
+    createTelemetry(id, {
+      firmwareVersion: "0.1.0-dev",
+      gitCommit: "6c0b875",
+      gitDirty: false,
+      sensorStatus: "ok",
+      sensorValid: true,
+      settingsPersisted: true,
+      storageStatus: "saved",
+    }),
+  );
+
+  const result = await post("/api/server", {});
+
+  const room = result.data.rooms.find((item) => item.id === id);
+
+  assert.ok(room);
+  assert.equal(room.firmwareVersion, "0.1.0-dev");
+  assert.equal(room.gitCommit, "6c0b875");
+  assert.equal(room.gitDirty, false);
+  assert.equal(room.sensorValid, true);
+  assert.equal(room.settingsPersisted, true);
+  assert.equal(room.storageStatus, "saved");
+  assert.equal(room.online, true);
+  assert.ok(room.ageMs >= 0);
+});
+
+// =====================================================
+// TC-API-14
+// =====================================================
+
+test("Legacy device remains compatible without diagnostics", async () => {
+  const id = "Test-LegacyDiagnostics";
+
+  await post(
+    "/api/esp",
+    createTelemetry(id, {
+      hyst: 0.3,
+    }),
+  );
+
+  const result = await post("/api/server", {});
+
+  const room = result.data.rooms.find((item) => item.id === id);
+
+  assert.ok(room);
+  assert.equal(room.online, true);
+  assert.equal(room.hyst, 0.3);
+  assert.equal(room.firmwareVersion, null);
+  assert.equal(room.sensorValid, null);
+  assert.equal(room.sensorStatus, "unknown");
+});
+
+// =====================================================
+// TC-API-15
+// =====================================================
+
+test("Invalid telemetry preserves previous device state and pending command", async () => {
+  const id = "Test-InvalidTelemetry";
+
+  await post(
+    "/api/esp",
+    createTelemetry(id, {
+      temp: 21,
+    }),
+  );
+
+  await post("/api/server", {
+    id,
+    cmd: {
+      setpoint: 25,
+    },
+  });
+
+  const invalid = await post(
+    "/api/esp",
+    createTelemetry(id, {
+      temp: "invalid",
+    }),
+  );
+
+  assert.equal(invalid.status, 400);
+
+  const website = await post("/api/server", {
+    id,
+  });
+
+  const room = website.data.rooms.find((item) => item.id === id);
+
+  assert.equal(room.temp, 21);
+  assert.equal(website.data.cmd.setpoint, 25);
+});
+
+// =====================================================
+// TC-API-16
+// =====================================================
+
+test("Device can be online with a sensor fault", async () => {
+  const id = "Test-SensorFault";
+
+  const esp = await post(
+    "/api/esp",
+    createTelemetry(id, {
+      temp: null,
+      rawTemp: null,
+      hum: null,
+      relay: 0,
+      sensorStatus: "unavailable",
+      sensorValid: false,
+    }),
+  );
+
+  assert.equal(esp.status, 200);
+
+  const website = await post("/api/server", {});
+
+  const room = website.data.rooms.find((item) => item.id === id);
+
+  assert.equal(room.online, true);
+  assert.equal(room.sensorValid, false);
+  assert.equal(room.sensorStatus, "unavailable");
+  assert.equal(room.temp, null);
+  assert.equal(room.relay, 0);
+});

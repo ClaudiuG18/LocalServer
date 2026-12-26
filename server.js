@@ -1,11 +1,11 @@
 const express = require("express");
 const cors = require("cors");
 const app = express();
-
 const {
   validateControlCommand,
 } = require("./src/validation/thermostat.validation");
-
+const { validateTelemetry } = require("./src/validation/telemetry.validation");
+const { withDeviceStatus } = require("./src/services/device.service");
 app.use(cors());
 app.use(express.json());
 
@@ -34,99 +34,64 @@ app.get("/api", (req, res) => {
 // ESP → SERVER
 // =====================================================
 
+// =====================================================
+// ESP → SERVER
+// =====================================================
+
 app.post("/api/esp", (req, res) => {
-  console.log("Primesc de la ESP:", req.body);
+  const result = validateTelemetry(req.body);
 
-  const { id, temp, rawTemp, hum, setpoint, calibTemp, hyst, relay } = req.body;
-
-  // ---------------------------------------------------
-  // Verificare ID
-  // ---------------------------------------------------
-
-  if (!id) {
+  if (!result.ok) {
     return res.status(400).json({
       ok: false,
-      error: "Missing ESP id",
+      error: result.error,
     });
   }
 
-  // ---------------------------------------------------
-  // Verificăm dacă există o comandă de la website
-  // ---------------------------------------------------
+  const telemetry = result.value;
 
-  const espCmd = cmdStore[id] || {};
+  const { id, setpoint, calibTemp } = telemetry;
 
-  const commandSetpoint =
-    espCmd.setpoint !== undefined ? Number(espCmd.setpoint) : Number(setpoint);
+  // ===================================================
+  // STORE REPORTED DEVICE STATE
+  // ===================================================
 
-  const commandCalibTemp =
-    espCmd.calibTemp !== undefined
-      ? Number(espCmd.calibTemp)
-      : Number(calibTemp);
-
-  // ---------------------------------------------------
-  // Salvăm datele REALE raportate de ESP
-  // ---------------------------------------------------
+  const previous = dataStore[id];
 
   dataStore[id] = {
-    id,
-
-    temp: Number(temp),
-    rawTemp: Number(rawTemp),
-    hum: Number(hum),
-
-    setpoint: Number(setpoint),
-    calibTemp: Number(calibTemp),
-    hyst: Number(hyst),
-
-    relay: Number(relay),
-
+    ...telemetry,
     lastUpdate: Date.now(),
   };
 
-  // ---------------------------------------------------
-  // LOG
-  // ---------------------------------------------------
+  // Log initialization and sensor status changes only.
 
-  console.log(
-    `ESP ${id} | ` +
-      `temp: ${temp} | ` +
-      `rawTemp: ${rawTemp} | ` +
-      `hum: ${hum} | ` +
-      `setpoint: ${setpoint} | ` +
-      `calib: ${calibTemp} | ` +
-      `hyst: ${hyst} | ` +
-      `relay: ${relay}`,
-  );
+  if (!previous) {
+    console.log(`Device registered: ${id}`);
+  } else if (previous.sensorStatus !== telemetry.sensorStatus) {
+    console.log(`${id}: Sensor status changed to ${telemetry.sensorStatus}`);
+  }
 
-  // ---------------------------------------------------
-  // COMANDA A FOST LIVRATĂ
-  // ---------------------------------------------------
-  //
-  // Foarte important:
-  //
-  // Dacă website-ul a trimis o comandă,
-  // o trimitem către ESP o singură dată.
-  //
-  // După ce ESP a primit răspunsul,
-  // ștergem comanda.
-  //
-  // Astfel o valoare veche de pe server
-  // nu poate suprascrie o valoare setată
-  // ulterior din aplicația MAUI.
-  // ---------------------------------------------------
+  // ===================================================
+  // LEGACY COMMAND HANDLING
+  // ===================================================
+
+  const espCmd = cmdStore[id] || {};
+
+  const commandSetpoint = espCmd.setpoint ?? setpoint;
+
+  const commandCalibTemp = espCmd.calibTemp ?? calibTemp;
 
   const hadCommand = Object.keys(espCmd).length > 0;
 
   if (hadCommand) {
     delete cmdStore[id];
 
-    console.log(`Command delivered to ESP ${id} and removed from cmdStore.`);
+    console.log(`Legacy command included in response for ${id}`);
   }
 
-  // ---------------------------------------------------
-  // RESPONSE → ESP
-  // ---------------------------------------------------
+  // ===================================================
+  // RESPONSE
+  // ===================================================
 
   res.json({
     ok: true,
@@ -195,7 +160,11 @@ app.post("/api/server", (req, res) => {
   // RESPONSE
   // ===================================================
 
-  const rooms = Object.values(dataStore);
+  const now = Date.now();
+
+  const rooms = Object.values(dataStore).map((device) =>
+    withDeviceStatus(device, now),
+  );
 
   res.json({
     rooms,
