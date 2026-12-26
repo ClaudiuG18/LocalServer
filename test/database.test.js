@@ -1,0 +1,265 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+
+const { openDatabase, SCHEMA_VERSION } = require("../src/database/database");
+
+const TIMESTAMP = 1800000000000;
+
+// =====================================================
+// TEST HELPERS
+// =====================================================
+
+function createTestDatabase(t) {
+  const db = openDatabase(":memory:");
+
+  t.after(() => db.close());
+
+  return db;
+}
+
+function temporaryDatabaseFile(t) {
+  const directory = mkdtempSync(join(tmpdir(), "thermostat-test-"));
+
+  t.after(() => {
+    rmSync(directory, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  return join(directory, "test.db");
+}
+
+function insertDevice(db, id = "Test1") {
+  db.prepare(
+    `
+    INSERT INTO devices (
+      id,
+      first_seen,
+      last_seen,
+      current_json
+    )
+    VALUES (?, ?, ?, ?)
+  `,
+  ).run(
+    id,
+    TIMESTAMP,
+    TIMESTAMP,
+    JSON.stringify({
+      id,
+      temp: 21.5,
+    }),
+  );
+}
+
+function insertTelemetry(db, id = "Test1", temp = 21.5, relay = 0) {
+  db.prepare(
+    `
+    INSERT INTO telemetry_history (
+      device_id,
+      sampled_at,
+      minute_bucket,
+      temp,
+      raw_temp,
+      humidity,
+      setpoint,
+      calibration,
+      hysteresis,
+      relay,
+      sensor_valid
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  ).run(
+    id,
+    TIMESTAMP,
+    TIMESTAMP,
+    temp,
+    temp,
+    temp === null ? null : 60,
+    22,
+    0,
+    0.5,
+    relay,
+    temp === null ? 0 : 1,
+  );
+}
+
+// =====================================================
+// DATABASE INITIALIZATION
+// =====================================================
+
+test("Database schema is initialized correctly", (t) => {
+  const db = createTestDatabase(t);
+
+  const tables = db
+    .prepare(
+      `
+    SELECT name
+    FROM sqlite_master
+    WHERE type = 'table'
+    ORDER BY name
+  `,
+    )
+    .all();
+
+  assert.deepEqual(
+    tables.map((table) => table.name),
+    ["devices", "telemetry_history"],
+  );
+
+  const version = db.prepare("PRAGMA user_version").get();
+
+  assert.equal(version.user_version, SCHEMA_VERSION);
+});
+
+// =====================================================
+// PERSISTENCE
+// =====================================================
+
+test("Database preserves data after reopening", (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  const firstDb = openDatabase(filename);
+
+  try {
+    insertDevice(firstDb);
+    insertTelemetry(firstDb);
+  } finally {
+    firstDb.close();
+  }
+
+  const secondDb = openDatabase(filename);
+
+  try {
+    const device = secondDb
+      .prepare(
+        `
+      SELECT * FROM devices WHERE id = ?
+    `,
+      )
+      .get("Test1");
+
+    assert.equal(device.id, "Test1");
+
+    const telemetry = secondDb
+      .prepare(
+        `
+      SELECT * FROM telemetry_history
+      WHERE device_id = ?
+    `,
+      )
+      .get("Test1");
+
+    assert.equal(telemetry.temp, 21.5);
+    assert.equal(telemetry.setpoint, 22);
+
+    const version = secondDb.prepare("PRAGMA user_version").get();
+
+    assert.equal(version.user_version, SCHEMA_VERSION);
+  } finally {
+    secondDb.close();
+  }
+});
+
+// =====================================================
+// REFERENTIAL INTEGRITY
+// =====================================================
+
+test("Telemetry requires an existing device", (t) => {
+  const db = createTestDatabase(t);
+
+  assert.throws(
+    () => insertTelemetry(db, "UnknownDevice"),
+    /FOREIGN KEY constraint failed/i,
+  );
+});
+
+// =====================================================
+// DUPLICATE PROTECTION
+// =====================================================
+
+test("Duplicate telemetry minute is rejected", (t) => {
+  const db = createTestDatabase(t);
+
+  insertDevice(db);
+  insertTelemetry(db);
+
+  assert.throws(() => insertTelemetry(db), /UNIQUE constraint failed/i);
+
+  const result = db
+    .prepare(
+      `
+    SELECT COUNT(*) AS count
+    FROM telemetry_history
+  `,
+    )
+    .get();
+
+  assert.equal(result.count, 1);
+});
+
+// =====================================================
+// SENSOR FAULT DATA
+// =====================================================
+
+test("Sensor fault telemetry accepts null values", (t) => {
+  const db = createTestDatabase(t);
+
+  insertDevice(db);
+  insertTelemetry(db, "Test1", null);
+
+  const telemetry = db
+    .prepare(
+      `
+    SELECT * FROM telemetry_history
+  `,
+    )
+    .get();
+
+  assert.equal(telemetry.temp, null);
+  assert.equal(telemetry.raw_temp, null);
+  assert.equal(telemetry.humidity, null);
+  assert.equal(telemetry.sensor_valid, 0);
+});
+
+// =====================================================
+// DATA VALIDATION
+// =====================================================
+
+test("Invalid relay state is rejected", (t) => {
+  const db = createTestDatabase(t);
+
+  insertDevice(db);
+
+  assert.throws(
+    () => insertTelemetry(db, "Test1", 21.5, 2),
+    /CHECK constraint failed/i,
+  );
+});
+
+// =====================================================
+// SCHEMA COMPATIBILITY
+// =====================================================
+
+test("Unsupported database schema is rejected", (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  const db = new DatabaseSync(filename);
+
+  try {
+    db.exec("PRAGMA user_version = 999");
+  } finally {
+    db.close();
+  }
+
+  assert.throws(
+    () => openDatabase(filename),
+    /Unsupported database schema version/,
+  );
+});
