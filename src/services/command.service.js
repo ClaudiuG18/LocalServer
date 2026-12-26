@@ -9,11 +9,16 @@ const { DEVICE_OFFLINE_TIMEOUT_MS } = require("./device.service");
 const COMMAND_TTL_MS = 60_000;
 
 class CommandManager {
-  constructor({ clock = Date.now, idFactory = randomUUID } = {}) {
+  constructor({
+    clock = Date.now,
+    idFactory = randomUUID,
+    onTransition = () => {},
+  } = {}) {
     this.commands = new Map();
 
     this.clock = clock;
     this.idFactory = idFactory;
+    this.onTransition = onTransition;
   }
 
   // ===================================================
@@ -24,14 +29,45 @@ class CommandManager {
     return command.status === "pending" || command.status === "sent";
   }
 
+  snapshot(command) {
+    return {
+      ...command,
+      values: { ...command.values },
+    };
+  }
+
+  commitTransition(command, eventType, occurredAt = this.clock()) {
+    // Persist the new state before modifying
+    // the in-memory command map.
+
+    this.onTransition(this.snapshot(command), eventType, occurredAt);
+
+    this.commands.set(command.deviceId, command);
+
+    return command;
+  }
+
+  expireCommand(command, now) {
+    return this.commitTransition(
+      {
+        ...command,
+        status: "expired",
+        completedAt: now,
+      },
+      "expired",
+      now,
+    );
+  }
+
   getInternal(deviceId) {
     const command = this.commands.get(deviceId);
 
     if (!command) return null;
 
-    if (this.isActive(command) && this.clock() >= command.expiresAt) {
-      command.status = "expired";
-      command.completedAt = this.clock();
+    const now = this.clock();
+
+    if (this.isActive(command) && now >= command.expiresAt) {
+      return this.expireCommand(command, now);
     }
 
     return command;
@@ -40,12 +76,7 @@ class CommandManager {
   getStatus(deviceId) {
     const command = this.getInternal(deviceId);
 
-    if (!command) return null;
-
-    return {
-      ...command,
-      values: { ...command.values },
-    };
+    return command ? this.snapshot(command) : null;
   }
 
   // ===================================================
@@ -117,11 +148,11 @@ class CommandManager {
       reason: null,
     };
 
-    this.commands.set(device.id, command);
+    this.commitTransition(command, "queued", now);
 
     return {
       ok: true,
-      command: this.getStatus(device.id),
+      command: this.snapshot(command),
     };
   }
 
@@ -140,40 +171,64 @@ class CommandManager {
       return null;
     }
 
-    // Reject delivery if the device has restarted or
-    // its settings have changed since command creation.
+    const now = this.clock();
+
+    if (now >= command.expiresAt) {
+      this.expireCommand(command, now);
+      return null;
+    }
+
+    // Reject outdated commands.
 
     if (
       device.bootId !== command.expectedBootId ||
       device.settingsRevision !== command.expectedRevision
     ) {
-      command.status = command.attempts === 0 ? "cancelled" : "unconfirmed";
+      this.commitTransition(
+        {
+          ...command,
 
-      command.reason =
-        device.bootId !== command.expectedBootId
-          ? "boot_changed"
-          : "revision_changed";
+          status: command.attempts === 0 ? "cancelled" : "unconfirmed",
 
-      command.completedAt = this.clock();
+          reason:
+            device.bootId !== command.expectedBootId
+              ? "boot_changed"
+              : "revision_changed",
+
+          completedAt: now,
+        },
+        "conflict",
+        now,
+      );
 
       return null;
     }
 
-    const now = this.clock();
+    // Prepare the next delivery attempt.
 
-    command.status = "sent";
-    command.sentAt ??= now;
-    command.attempts++;
+    const updated = {
+      ...command,
+
+      status: "sent",
+
+      sentAt: command.sentAt ?? now,
+
+      attempts: command.attempts + 1,
+    };
+
+    const eventType = command.attempts === 0 ? "sent" : "retry";
+
+    this.commitTransition(updated, eventType, now);
 
     return {
-      commandId: command.commandId,
+      commandId: updated.commandId,
 
-      expectedBootId: command.expectedBootId,
-      expectedRevision: command.expectedRevision,
+      expectedBootId: updated.expectedBootId,
+      expectedRevision: updated.expectedRevision,
 
-      expiresInMs: Math.max(0, command.expiresAt - now),
+      expiresInMs: Math.max(0, updated.expiresAt - now),
 
-      values: { ...command.values },
+      values: { ...updated.values },
     };
   }
 
@@ -208,14 +263,27 @@ class CommandManager {
       return false;
     }
 
-    command.status = ack.status;
+    const now = this.clock();
 
-    command.settingsPersisted =
-      ack.status === "applied" ? ack.settingsPersisted : null;
+    if (now >= command.expiresAt) {
+      this.expireCommand(command, now);
+      return false;
+    }
 
-    command.reason = typeof ack.reason === "string" ? ack.reason : null;
+    const updated = {
+      ...command,
 
-    command.completedAt = this.clock();
+      status: ack.status,
+
+      settingsPersisted:
+        ack.status === "applied" ? ack.settingsPersisted : null,
+
+      reason: typeof ack.reason === "string" ? ack.reason : null,
+
+      completedAt: now,
+    };
+
+    this.commitTransition(updated, "acknowledged", now);
 
     return true;
   }

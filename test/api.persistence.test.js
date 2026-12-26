@@ -6,7 +6,7 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
 const { createApp } = require("../server");
-
+const { CommandRepository } = require("../src/repositories/command.repository");
 const { openDatabase } = require("../src/database/database");
 
 // =====================================================
@@ -73,7 +73,7 @@ async function withServer(filename, callback) {
       };
     }
 
-    await callback(post);
+    await callback(post, db);
   } finally {
     try {
       if (server?.listening) {
@@ -122,7 +122,19 @@ test("Backend restart preserves devices but discards pending v2 commands", async
 
   // Second backend session.
 
-  await withServer(filename, async (post) => {
+  await withServer(filename, async (post, db) => {
+    const repository = new CommandRepository(db);
+
+    const recovered = repository.findById(oldCommandId);
+
+    assert.equal(recovered.status, "cancelled");
+    assert.equal(recovered.reason, "backend_restarted");
+    assert.equal(recovered.attempts, 0);
+
+    assert.equal(
+      repository.findEvents(oldCommandId).at(-1).eventType,
+      "backend_restart",
+    );
     const result = await post("/api/server", {
       id: "Test1",
     });
@@ -253,5 +265,167 @@ test("Backend restart discards pending legacy commands", async (t) => {
       setpoint: 22,
       calibTemp: -5,
     });
+  });
+});
+
+// =====================================================
+// SENT COMMAND RESTART RECOVERY
+// =====================================================
+
+test("Backend restart preserves sent command as unconfirmed", async (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  let commandId;
+
+  // First backend session.
+
+  await withServer(filename, async (post, db) => {
+    const repository = new CommandRepository(db);
+
+    await post("/api/esp", createTelemetry());
+
+    const queued = await post("/api/server", {
+      id: "Test1",
+      cmd: { setpoint: 25 },
+    });
+
+    assert.equal(queued.status, 200);
+
+    commandId = queued.data.commandStatus.commandId;
+
+    const sent = await post("/api/esp", createTelemetry());
+
+    assert.equal(sent.status, 200);
+
+    assert.equal(sent.data.command.commandId, commandId);
+
+    assert.equal(repository.findById(commandId).status, "sent");
+  });
+
+  // Second backend session.
+
+  await withServer(filename, async (post, db) => {
+    const repository = new CommandRepository(db);
+
+    const recovered = repository.findById(commandId);
+
+    assert.equal(recovered.status, "unconfirmed");
+
+    assert.equal(recovered.reason, "backend_restarted");
+
+    assert.equal(recovered.attempts, 1);
+
+    // Old command is not retransmitted.
+
+    const telemetry = await post(
+      "/api/esp",
+      createTelemetry({
+        setpoint: 25,
+        settingsRevision: 1,
+
+        ack: {
+          commandId,
+          status: "applied",
+          settingsPersisted: true,
+        },
+      }),
+    );
+
+    assert.equal(telemetry.status, 200);
+    assert.equal(telemetry.data.command, null);
+
+    // Historical command is not reopened.
+
+    assert.equal(repository.findById(commandId).status, "unconfirmed");
+
+    const status = await post("/api/server", {
+      id: "Test1",
+    });
+
+    const room = status.data.rooms.find((device) => device.id === "Test1");
+
+    assert.equal(room.setpoint, 25);
+    assert.equal(room.online, true);
+
+    // New commands are permitted.
+
+    const queued = await post("/api/server", {
+      id: "Test1",
+      cmd: { setpoint: 23 },
+    });
+
+    assert.equal(queued.status, 200);
+
+    assert.notEqual(queued.data.commandStatus.commandId, commandId);
+  });
+});
+
+// =====================================================
+// COMPLETED COMMAND HISTORY AFTER RESTART
+// =====================================================
+
+test("Backend restart preserves completed command history", async (t) => {
+  const filename = temporaryDatabaseFile(t);
+
+  let commandId;
+
+  // Execute and acknowledge a command.
+
+  await withServer(filename, async (post) => {
+    await post("/api/esp", createTelemetry());
+
+    const queued = await post("/api/server", {
+      id: "Test1",
+      cmd: { setpoint: 24 },
+    });
+
+    commandId = queued.data.commandStatus.commandId;
+
+    await post("/api/esp", createTelemetry());
+
+    const applied = await post(
+      "/api/esp",
+      createTelemetry({
+        setpoint: 24,
+        settingsRevision: 1,
+
+        ack: {
+          commandId,
+          status: "applied",
+          settingsPersisted: false,
+        },
+      }),
+    );
+
+    assert.equal(applied.status, 200);
+    assert.equal(applied.data.command, null);
+  });
+
+  // Reopen the same database.
+
+  await withServer(filename, async (post, db) => {
+    const repository = new CommandRepository(db);
+
+    const stored = repository.findById(commandId);
+
+    assert.equal(stored.status, "applied");
+    assert.equal(stored.settingsPersisted, false);
+    assert.equal(stored.attempts, 1);
+
+    const events = repository.findEvents(commandId);
+
+    assert.deepEqual(
+      events.map((event) => event.eventType),
+      ["queued", "sent", "acknowledged"],
+    );
+
+    const result = await post("/api/server", {
+      id: "Test1",
+    });
+
+    // The completed command is available in history,
+    // but it is not restored into the active manager.
+
+    assert.equal(result.data.commandStatus, null);
   });
 });

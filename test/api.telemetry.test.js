@@ -6,7 +6,7 @@ const { createApp } = require("../server");
 const { openDatabase } = require("../src/database/database");
 
 const { DeviceRepository } = require("../src/repositories/device.repository");
-
+const { CommandRepository } = require("../src/repositories/command.repository");
 const {
   TelemetryRepository,
 } = require("../src/repositories/telemetry.repository");
@@ -482,4 +482,301 @@ test("History API returns an empty result for a known device", async (t) => {
   assert.deepEqual(result.data.samples, []);
   assert.equal(result.data.hasMore, false);
   assert.equal(result.data.nextFrom, null);
+});
+
+// =====================================================
+// COMMAND TEST HELPERS
+// =====================================================
+
+function blockCommandEvent(db, eventType) {
+  assert.ok(["queued", "sent", "acknowledged"].includes(eventType));
+
+  db.exec(`
+    CREATE TRIGGER simulate_command_failure
+    BEFORE INSERT ON command_events
+    WHEN NEW.event_type = '${eventType}'
+    BEGIN
+      SELECT RAISE(
+        ABORT,
+        'Simulated command storage failure'
+      );
+    END;
+  `);
+}
+
+function unblockCommandEvent(db) {
+  db.exec(`
+    DROP TRIGGER simulate_command_failure;
+  `);
+}
+
+// =====================================================
+// COMMAND LIFECYCLE PERSISTENCE
+// =====================================================
+
+test("API persists command lifecycle and retries", async (t) => {
+  const { db, post, advanceTime } = await setup(t);
+
+  const repository = new CommandRepository(db);
+
+  await post("/api/esp", createTelemetry());
+
+  const queued = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  assert.equal(queued.status, 200);
+
+  const commandId = queued.data.commandStatus.commandId;
+
+  assert.equal(repository.findById(commandId).status, "pending");
+
+  advanceTime(10000);
+
+  const sent = await post("/api/esp", createTelemetry());
+
+  assert.equal(sent.data.command.commandId, commandId);
+
+  advanceTime(10000);
+
+  const retry = await post("/api/esp", createTelemetry());
+
+  assert.equal(retry.data.command.commandId, commandId);
+
+  advanceTime(10000);
+
+  const applied = await post(
+    "/api/esp",
+    createTelemetry({
+      setpoint: 25,
+      settingsRevision: 1,
+
+      ack: {
+        commandId,
+        status: "applied",
+        settingsPersisted: true,
+      },
+    }),
+  );
+
+  assert.equal(applied.status, 200);
+  assert.equal(applied.data.command, null);
+
+  const stored = repository.findById(commandId);
+
+  assert.equal(stored.status, "applied");
+  assert.equal(stored.attempts, 2);
+  assert.equal(stored.settingsPersisted, true);
+
+  assert.deepEqual(
+    repository.findEvents(commandId).map((event) => event.eventType),
+    ["queued", "sent", "retry", "acknowledged"],
+  );
+});
+
+// =====================================================
+// QUEUE FAILURE
+// =====================================================
+
+test("Command queue storage failure leaves no active command", async (t) => {
+  const { db, post } = await setup(t);
+
+  const repository = new CommandRepository(db);
+
+  await post("/api/esp", createTelemetry());
+
+  blockCommandEvent(db, "queued");
+
+  const failed = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  assert.equal(failed.status, 503);
+
+  assert.equal(repository.findByDevice("Test1").length, 0);
+
+  const status = await post("/api/server", {
+    id: "Test1",
+  });
+
+  assert.equal(status.data.commandStatus, null);
+
+  unblockCommandEvent(db);
+
+  const recovered = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  assert.equal(recovered.status, 200);
+
+  assert.equal(recovered.data.commandStatus.status, "pending");
+});
+
+// =====================================================
+// DELIVERY FAILURE
+// =====================================================
+
+test("Command delivery is blocked when persistence fails", async (t) => {
+  const { db, post } = await setup(t);
+
+  const repository = new CommandRepository(db);
+
+  await post("/api/esp", createTelemetry());
+
+  const queued = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  const commandId = queued.data.commandStatus.commandId;
+
+  blockCommandEvent(db, "sent");
+
+  const failed = await post("/api/esp", createTelemetry());
+
+  assert.equal(failed.status, 503);
+
+  assert.equal(failed.data.command, undefined);
+
+  const stored = repository.findById(commandId);
+
+  assert.equal(stored.status, "pending");
+  assert.equal(stored.attempts, 0);
+
+  const status = await post("/api/server", {
+    id: "Test1",
+  });
+
+  assert.equal(status.data.commandStatus.status, "pending");
+
+  assert.equal(status.data.commandStatus.attempts, 0);
+
+  unblockCommandEvent(db);
+
+  const recovered = await post("/api/esp", createTelemetry());
+
+  assert.equal(recovered.status, 200);
+
+  assert.equal(recovered.data.command.commandId, commandId);
+
+  assert.equal(repository.findById(commandId).attempts, 1);
+});
+
+// =====================================================
+// ACKNOWLEDGEMENT FAILURE
+// =====================================================
+
+test("Failed ACK persistence leaves the command unconfirmed by backend", async (t) => {
+  const { db, post } = await setup(t);
+
+  const repository = new CommandRepository(db);
+
+  await post("/api/esp", createTelemetry());
+
+  const queued = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  const commandId = queued.data.commandStatus.commandId;
+
+  await post("/api/esp", createTelemetry());
+
+  blockCommandEvent(db, "acknowledged");
+
+  const acknowledgement = createTelemetry({
+    setpoint: 25,
+    settingsRevision: 1,
+
+    ack: {
+      commandId,
+      status: "applied",
+      settingsPersisted: true,
+    },
+  });
+
+  const failed = await post("/api/esp", acknowledgement);
+
+  assert.equal(failed.status, 503);
+
+  assert.equal(repository.findById(commandId).status, "sent");
+
+  const status = await post("/api/server", {
+    id: "Test1",
+  });
+
+  assert.equal(status.data.commandStatus.status, "sent");
+
+  unblockCommandEvent(db);
+
+  // ESP repeats the same acknowledgement.
+
+  const recovered = await post("/api/esp", acknowledgement);
+
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.data.command, null);
+
+  const stored = repository.findById(commandId);
+
+  assert.equal(stored.status, "applied");
+  assert.equal(stored.attempts, 1);
+  assert.equal(stored.settingsPersisted, true);
+});
+
+// =====================================================
+// CONFLICT AND EXPIRATION HISTORY
+// =====================================================
+
+test("API persists conflict and expiration events", async (t) => {
+  const { db, post, advanceTime } = await setup(t);
+
+  const repository = new CommandRepository(db);
+
+  await post("/api/esp", createTelemetry());
+
+  const first = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+
+  const firstId = first.data.commandStatus.commandId;
+
+  // A local settings change invalidates
+  // the pending remote command.
+
+  await post(
+    "/api/esp",
+    createTelemetry({
+      settingsRevision: 1,
+      setpoint: 20,
+    }),
+  );
+
+  assert.equal(repository.findById(firstId).status, "cancelled");
+
+  assert.equal(repository.findById(firstId).reason, "revision_changed");
+
+  assert.equal(repository.findEvents(firstId).at(-1).eventType, "conflict");
+
+  // Create a different command and expire it.
+
+  const second = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 26 },
+  });
+
+  const secondId = second.data.commandStatus.commandId;
+
+  advanceTime(60000);
+
+  await post("/api/server", {
+    id: "Test1",
+  });
+
+  assert.equal(repository.findById(secondId).status, "expired");
+
+  assert.equal(repository.findEvents(secondId).at(-1).eventType, "expired");
 });

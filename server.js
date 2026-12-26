@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const { CommandRepository } = require("./src/repositories/command.repository");
 
 const { mkdirSync } = require("node:fs");
 const { join, resolve, dirname } = require("node:path");
@@ -31,7 +32,30 @@ function createApp(db, { clock = Date.now } = {}) {
 
   const deviceRepository = new DeviceRepository(db);
   const telemetryRepository = new TelemetryRepository(db);
-  const commandManager = new CommandManager({ clock });
+
+  const commandRepository = new CommandRepository(db);
+
+  const recoveredCommands = commandRepository.recoverInterrupted(clock());
+
+  if (recoveredCommands > 0) {
+    console.log(`Recovered interrupted commands: ${recoveredCommands}`);
+  }
+
+  const commandManager = new CommandManager({
+    clock,
+
+    onTransition(command, eventType, occurredAt) {
+      try {
+        commandRepository.record(command, eventType, occurredAt);
+      } catch (cause) {
+        const error = new Error("Command storage unavailable", { cause });
+
+        error.code = "COMMAND_STORAGE_UNAVAILABLE";
+
+        throw error;
+      }
+    },
+  });
 
   const cmdStore = Object.create(null);
 
@@ -362,7 +386,18 @@ function createApp(db, { clock = Date.now } = {}) {
       });
     }
   });
+  app.use((error, req, res, next) => {
+    if (error.code !== "COMMAND_STORAGE_UNAVAILABLE" || res.headersSent) {
+      return next(error);
+    }
 
+    console.error("Command persistence failed:", error.cause);
+
+    return res.status(503).json({
+      ok: false,
+      error: "Command storage unavailable",
+    });
+  });
   return app;
 }
 
