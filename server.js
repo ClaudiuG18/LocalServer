@@ -17,16 +17,20 @@ const { CommandManager } = require("./src/services/command.service");
 const { openDatabase } = require("./src/database/database");
 
 const { DeviceRepository } = require("./src/repositories/device.repository");
+const {
+  TelemetryRepository,
+} = require("./src/repositories/telemetry.repository");
 
 // =====================================================
 // APPLICATION FACTORY
 // =====================================================
 
-function createApp(db) {
+function createApp(db, { clock = Date.now } = {}) {
   const app = express();
 
   const deviceRepository = new DeviceRepository(db);
-  const commandManager = new CommandManager();
+  const telemetryRepository = new TelemetryRepository(db);
+  const commandManager = new CommandManager({ clock });
 
   const cmdStore = Object.create(null);
 
@@ -42,13 +46,41 @@ function createApp(db) {
   // DEVICE STATUS
   // ===================================================
 
-  function getCurrentDeviceStatus(device, now = Date.now()) {
+  function getCurrentDeviceStatus(device, now = clock()) {
     const status = withDeviceStatus(device, now);
 
     return {
       ...status,
       online: seenSinceStartup.has(device.id) && status.online,
     };
+  }
+
+  // ===================================================
+  // ATOMIC TELEMETRY STORAGE
+  // ===================================================
+
+  function storeTelemetry(telemetry) {
+    const device = {
+      ...telemetry,
+      lastUpdate: clock(),
+    };
+
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+      const previous = deviceRepository.findById(device.id);
+
+      deviceRepository.upsert(device);
+
+      telemetryRepository.record(device);
+
+      db.exec("COMMIT");
+
+      return previous;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   // ===================================================
@@ -82,16 +114,10 @@ function createApp(db) {
     // =================================================
     // PERSIST DEVICE STATE
     // =================================================
-
     let previous;
 
     try {
-      previous = deviceRepository.findById(id);
-
-      deviceRepository.upsert({
-        ...telemetry,
-        lastUpdate: Date.now(),
-      });
+      previous = storeTelemetry(telemetry);
     } catch (error) {
       console.error("Device storage failed:", error);
 
@@ -231,7 +257,7 @@ function createApp(db) {
     // DEVICE STATUS
     // =================================================
 
-    const now = Date.now();
+    const now = clock();
 
     const rooms = deviceRepository.findAll().map((device) => ({
       ...getCurrentDeviceStatus(device, now),
