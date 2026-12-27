@@ -25,7 +25,13 @@ const { DeviceRepository } = require("./src/repositories/device.repository");
 const {
   TelemetryRepository,
 } = require("./src/repositories/telemetry.repository");
+const {
+  validateDailyHistoryQuery,
+} = require("./src/validation/daily-history.validation");
 
+const {
+  getCombinedDailyStatistics,
+} = require("./src/services/daily-statistics.service");
 // =====================================================
 // APPLICATION FACTORY
 // =====================================================
@@ -389,6 +395,54 @@ function createApp(db, { clock = Date.now } = {}) {
       });
     }
   });
+
+  // =====================================================
+  // DAILY TELEMETRY HISTORY
+  // =====================================================
+
+  app.get("/api/history/daily", (req, res) => {
+    const result = validateDailyHistoryQuery(req.query);
+
+    if (!result.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: result.error,
+      });
+    }
+
+    const { deviceId, from, to } = result.value;
+
+    try {
+      const device = deviceRepository.findById(deviceId);
+
+      if (!device) {
+        return res.status(404).json({
+          ok: false,
+          error: "Device not found",
+        });
+      }
+
+      const days = getCombinedDailyStatistics(db, deviceId, from, to);
+
+      return res.json({
+        ok: true,
+        deviceId,
+        from,
+        to,
+        timezone: "UTC",
+        count: days.length,
+        days,
+      });
+    } catch (error) {
+      console.error("Daily history query failed:", error);
+
+      return res.status(503).json({
+        ok: false,
+        error: "Daily history unavailable",
+      });
+    }
+  });
+
   // ===================================================
   // COMMAND HISTORY
   // ===================================================
