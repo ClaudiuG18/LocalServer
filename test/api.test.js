@@ -300,6 +300,8 @@ test("Invalid command does not overwrite pending command", async () => {
 // =====================================================
 
 test("Website normalizes numeric strings", async () => {
+  await post("/api/esp", createTelemetry("Test-NumericString"));
+
   const result = await post("/api/server", {
     id: "Test-NumericString",
     cmd: {

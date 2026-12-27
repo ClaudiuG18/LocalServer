@@ -18,6 +18,7 @@ const { validateHistoryQuery } = require("./src/validation/history.validation");
 const { withDeviceStatus } = require("./src/services/device.service");
 
 const { CommandManager } = require("./src/services/command.service");
+const { LegacyCommandManager } = require("./src/services/legacy-command.service");
 
 const { openDatabase } = require("./src/database/database");
 
@@ -66,7 +67,7 @@ function createApp(db, { clock = Date.now } = {}) {
     },
   });
 
-  const cmdStore = Object.create(null);
+  const legacyCommands = new LegacyCommandManager({ clock });
 
   // Devices must report fresh telemetry after
   // every backend restart.
@@ -174,7 +175,7 @@ function createApp(db, { clock = Date.now } = {}) {
     // =================================================
 
     if (telemetry.protocolVersion === 2) {
-      delete cmdStore[id];
+      legacyCommands.clear(id);
 
       if (req.body.ack) {
         commandManager.acknowledge(telemetry, req.body.ack);
@@ -193,17 +194,13 @@ function createApp(db, { clock = Date.now } = {}) {
     // LEGACY PROTOCOL
     // =================================================
 
-    const espCmd = cmdStore[id] || {};
+    const espCmd = legacyCommands.take(telemetry, previous);
 
     const commandSetpoint = espCmd.setpoint ?? setpoint;
 
     const commandCalibTemp = espCmd.calibTemp ?? calibTemp;
 
-    const hadCommand = Object.keys(espCmd).length > 0;
-
-    if (hadCommand) {
-      delete cmdStore[id];
-
+    if (Object.keys(espCmd).length > 0) {
       console.log(`Legacy command included in response for ${id}`);
     }
 
@@ -256,17 +253,21 @@ function createApp(db, { clock = Date.now } = {}) {
 
       const device = deviceRepository.findById(id);
 
-      // Do not trust persisted device sessions
-      // before receiving new telemetry.
+      if (!device) {
+        return res.status(404).json({
+          ok: false,
+          error: "Device not found",
+        });
+      }
 
-      if (device && !seenSinceStartup.has(id)) {
+      if (!getCurrentDeviceStatus(device).online) {
         return res.status(409).json({
           ok: false,
           error: "Device offline",
         });
       }
 
-      if (device?.protocolVersion === 2) {
+      if (device.protocolVersion === 2) {
         const queued = commandManager.queue(device, result.value);
 
         if (!queued.ok) {
@@ -278,12 +279,7 @@ function createApp(db, { clock = Date.now } = {}) {
 
         console.log(`Command queued for ${id}:`, queued.command.commandId);
       } else {
-        // Legacy command handling
-
-        cmdStore[id] = {
-          ...(cmdStore[id] || {}),
-          ...result.value,
-        };
+        legacyCommands.queue(device, result.value);
       }
     }
 
@@ -325,7 +321,7 @@ function createApp(db, { clock = Date.now } = {}) {
           ? commandStatus.values
           : {}
         : requestedId
-          ? cmdStore[requestedId] || {}
+          ? legacyCommands.getValues(requestedId)
           : {};
 
     res.json({
