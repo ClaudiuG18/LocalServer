@@ -1017,3 +1017,40 @@ test("Command history queries refresh expired command state", async (t) => {
 
   assert.equal(details.data.events.at(-1).eventType, "expired");
 });
+
+test("Out-of-range settings telemetry preserves device state, history and pending command", async (t) => {
+  const { devices, telemetry, post, advanceTime } = await setup(t);
+
+  advanceTime(59000);
+  assert.equal((await post("/api/esp", createTelemetry())).status, 200);
+  const queued = await post("/api/server", {
+    id: "Test1",
+    cmd: { setpoint: 25 },
+  });
+  assert.equal(queued.status, 200);
+  assert.equal(queued.data.commandStatus.status, "pending");
+
+  advanceTime(1000);
+
+  for (const invalid of [
+    { setpoint: 31 },
+    { calibTemp: -21 },
+    { hyst: 0.3 },
+  ]) {
+    const result = await post("/api/esp", createTelemetry(invalid));
+    assert.equal(result.status, 400);
+  }
+
+  const stored = devices.findById("Test1");
+  assert.equal(stored.setpoint, 22);
+  assert.equal(stored.calibTemp, -5);
+  assert.equal(stored.hyst, 0.5);
+  assert.equal(stored.lastUpdate, START + 59000);
+
+  assert.equal(telemetry.findByDevice("Test1", START, START + 120000).length, 1);
+
+  const poll = await post("/api/server", { id: "Test1" });
+  assert.equal(poll.data.commandStatus.commandId, queued.data.commandStatus.commandId);
+  assert.equal(poll.data.commandStatus.status, "pending");
+  assert.equal(poll.data.commandStatus.attempts, 0);
+});

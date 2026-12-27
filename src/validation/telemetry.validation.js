@@ -1,4 +1,15 @@
-const { normalizeNumber } = require("./thermostat.validation");
+const {
+  normalizeNumber,
+  MIN_SETPOINT,
+  MAX_SETPOINT,
+  MIN_CALIBRATION,
+  MAX_CALIBRATION,
+} = require("./thermostat.validation");
+
+// The archived V1 firmware reports 0.3; current firmware uses 0.5.
+const CURRENT_HYSTERESIS = 0.5;
+const LEGACY_HYSTERESIS = 0.3;
+const HYSTERESIS_TOLERANCE = 1e-6;
 
 // =====================================================
 // HELPER FUNCTIONS
@@ -81,6 +92,20 @@ function validateTelemetry(body) {
     value[field] = number;
   }
 
+  if (value.setpoint < MIN_SETPOINT || value.setpoint > MAX_SETPOINT) {
+    return {
+      ok: false,
+      error: "Invalid telemetry field: setpoint",
+    };
+  }
+
+  if (value.calibTemp < MIN_CALIBRATION || value.calibTemp > MAX_CALIBRATION) {
+    return {
+      ok: false,
+      error: "Invalid telemetry field: calibTemp",
+    };
+  }
+
   // HEATING COMMAND
 
   const relay = normalizeNumber(body.relay);
@@ -124,6 +149,20 @@ function validateTelemetry(body) {
     return {
       ok: false,
       error: "Unsupported protocol version",
+    };
+  }
+
+  const supportedHysteresis =
+    protocolVersion === 2
+      ? [CURRENT_HYSTERESIS]
+      : [LEGACY_HYSTERESIS, CURRENT_HYSTERESIS];
+
+  if (!supportedHysteresis.some(
+    (expected) => Math.abs(value.hyst - expected) <= HYSTERESIS_TOLERANCE,
+  )) {
+    return {
+      ok: false,
+      error: "Invalid telemetry field: hyst",
     };
   }
 

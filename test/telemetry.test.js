@@ -120,3 +120,49 @@ test("Preserves false diagnostic flags", () => {
   assert.equal(result.value.gitDirty, false);
   assert.equal(result.value.settingsPersisted, false);
 });
+
+test("Telemetry accepts minimum and maximum thermostat settings", () => {
+  for (const settings of [
+    { setpoint: 5, calibTemp: -20 },
+    { setpoint: 30, calibTemp: 20 },
+  ]) {
+    const result = validateTelemetry(createTelemetry(settings));
+    assert.equal(result.ok, true);
+    assert.equal(result.value.setpoint, settings.setpoint);
+    assert.equal(result.value.calibTemp, settings.calibTemp);
+  }
+});
+
+test("Telemetry rejects out-of-range setpoint and calibration", () => {
+  for (const [field, values] of [
+    ["setpoint", [4.99, 30.01]],
+    ["calibTemp", [-20.01, 20.01]],
+  ]) {
+    for (const value of values) {
+      const result = validateTelemetry(createTelemetry({ [field]: value }));
+      assert.equal(result.ok, false);
+      assert.equal(result.error, `Invalid telemetry field: ${field}`);
+    }
+  }
+});
+
+test("Legacy telemetry accepts both supported hysteresis values and float rounding", () => {
+  for (const hyst of [0.3, 0.30000001, 0.5, "0.5"]) {
+    assert.equal(validateTelemetry(createTelemetry({ hyst })).ok, true);
+  }
+  for (const hyst of [0, -0.5, 0.4, 1, 100]) {
+    const result = validateTelemetry(createTelemetry({ hyst }));
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "Invalid telemetry field: hyst");
+  }
+});
+
+test("Protocol v2 telemetry requires current hysteresis", () => {
+  const protocol = { protocolVersion: 2, bootId: "boot-1", settingsRevision: 0 };
+  assert.equal(validateTelemetry(createTelemetry({ ...protocol, hyst: 0.5 })).ok, true);
+  for (const hyst of [0.3, 0.4, 0.6]) {
+    const result = validateTelemetry(createTelemetry({ ...protocol, hyst }));
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "Invalid telemetry field: hyst");
+  }
+});
