@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const { createApiAuth, resolveListenHost } = require("./src/security/api-auth");
 const { CommandRepository } = require("./src/repositories/command.repository");
 
 const { mkdirSync } = require("node:fs");
@@ -37,7 +38,7 @@ const {
 // APPLICATION FACTORY
 // =====================================================
 
-function createApp(db, { clock = Date.now } = {}) {
+function createApp(db, { clock = Date.now, auth = createApiAuth({}) } = {}) {
   const app = express();
 
   const deviceRepository = new DeviceRepository(db);
@@ -132,7 +133,7 @@ function createApp(db, { clock = Date.now } = {}) {
   // ESP -> SERVER
   // ===================================================
 
-  app.post("/api/esp", (req, res) => {
+  app.post("/api/esp", auth.requireDevice, (req, res) => {
     const result = validateTelemetry(req.body);
 
     if (!result.ok) {
@@ -217,6 +218,9 @@ function createApp(db, { clock = Date.now } = {}) {
   // ===================================================
   // WEBSITE -> SERVER
   // ===================================================
+
+  // All remaining API routes are restricted to the operator.
+  app.use("/api", auth.requireOperator);
 
   app.post("/api/server", (req, res) => {
     const { id, cmd: incomingCmd } = req.body || {};
@@ -557,7 +561,12 @@ function createApp(db, { clock = Date.now } = {}) {
 
 if (require.main === module) {
   const port = Number(process.env.PORT || 8787);
-  const host = process.env.HOST || "0.0.0.0";
+  const auth = createApiAuth(process.env);
+  const host = resolveListenHost(process.env, auth);
+
+  if (auth.mode === "disabled") {
+    console.warn("API authentication disabled. Development/bench use only.");
+  }
 
   const databasePath = resolve(
     process.env.DB_PATH || join(__dirname, "data", "thermostat.db"),
@@ -568,7 +577,7 @@ if (require.main === module) {
   });
 
   const db = openDatabase(databasePath);
-  const app = createApp(db);
+  const app = createApp(db, { auth });
 
   const server = app.listen(port, host, () => {
     console.log(`Server running on ${host}:${port}`);
