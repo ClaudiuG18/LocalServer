@@ -7,7 +7,8 @@
     "test": "node --test",
     "start": "node server.js",
     "backup": "node scripts/database-backup.js",
-    "restore": "node scripts/database-restore.js"
+    "restore": "node scripts/database-restore.js",
+    "archive": "node scripts/database-archive.js"
   },
   "keywords": [],
   "author": "",
