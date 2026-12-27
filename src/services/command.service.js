@@ -48,13 +48,18 @@ class CommandManager {
   }
 
   expireCommand(command, now) {
+    // A delivery attempt does not prove that the ESP received or
+    // applied the command. A missing ACK therefore leaves it unconfirmed.
+    const attempted = command.status === "sent" || command.attempts > 0;
+
     return this.commitTransition(
       {
         ...command,
-        status: "expired",
+        status: attempted ? "unconfirmed" : "expired",
+        reason: attempted ? "ack_timeout" : command.reason,
         completedAt: now,
       },
-      "expired",
+      attempted ? "ack_timeout" : "expired",
       now,
     );
   }

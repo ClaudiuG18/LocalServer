@@ -236,7 +236,7 @@ test("Rejected ACK stops further delivery attempts", () => {
 // EXPIRATION
 // =====================================================
 
-test("Expired command cannot be delivered again", () => {
+test("Sent command without ACK becomes unconfirmed and is not retried", () => {
   const { manager, device, advanceTime } = createFixture();
 
   manager.queue(device(), {
@@ -249,7 +249,8 @@ test("Expired command cannot be delivered again", () => {
 
   assert.equal(manager.nextForDevice(device()), null);
 
-  assert.equal(manager.getStatus("Test1").status, "expired");
+  assert.equal(manager.getStatus("Test1").status, "unconfirmed");
+  assert.equal(manager.getStatus("Test1").reason, "ack_timeout");
 
   assert.equal(
     manager.acknowledge(device(), {
@@ -329,4 +330,30 @@ test("Commands are independent for each device", () => {
     manager.nextForDevice(device({ id: "Coridor" })).values.setpoint,
     23,
   );
+});
+
+test("Undelivered command expires without becoming unconfirmed", () => {
+  const { manager, device, advanceTime } = createFixture();
+  manager.queue(device(), { setpoint: 25 });
+  advanceTime(COMMAND_TTL_MS);
+  assert.equal(manager.nextForDevice(device()), null);
+  const status = manager.getStatus("Test1");
+  assert.equal(status.status, "expired");
+  assert.equal(status.reason, null);
+  assert.equal(status.attempts, 0);
+});
+
+test("ACK at deadline does not change an unconfirmed command", () => {
+  const { manager, device, advanceTime } = createFixture();
+  manager.queue(device(), { setpoint: 25 });
+  const sent = manager.nextForDevice(device());
+  advanceTime(COMMAND_TTL_MS);
+  assert.equal(manager.acknowledge(device({ settingsRevision: 11 }), {
+    commandId: sent.commandId,
+    status: "applied",
+    settingsPersisted: true,
+  }), false);
+  assert.equal(manager.getStatus("Test1").status, "unconfirmed");
+  assert.equal(manager.getStatus("Test1").reason, "ack_timeout");
+  assert.equal(manager.nextForDevice(device()), null);
 });

@@ -1054,3 +1054,38 @@ test("Out-of-range settings telemetry preserves device state, history and pendin
   assert.equal(poll.data.commandStatus.status, "pending");
   assert.equal(poll.data.commandStatus.attempts, 0);
 });
+
+test("History persists ACK timeout as unconfirmed and ignores late ACK without retry", async (t) => {
+  const { db, post, get, advanceTime } = await setup(t);
+  const repository = new CommandRepository(db);
+  await post("/api/esp", createTelemetry());
+  const queued = await post("/api/server", { id: "Test1", cmd: { setpoint: 25 } });
+  assert.equal(queued.status, 200);
+  const commandId = queued.data.commandStatus.commandId;
+
+  const sent = await post("/api/esp", createTelemetry());
+  assert.equal(sent.data.command.commandId, commandId);
+  advanceTime(60000);
+
+  const details = await get(`/api/commands/${commandId}`);
+  assert.equal(details.status, 200);
+  assert.equal(details.data.command.status, "unconfirmed");
+  assert.equal(details.data.command.reason, "ack_timeout");
+  assert.equal(details.data.command.attempts, 1);
+  assert.equal(details.data.events.at(-1).eventType, "ack_timeout");
+
+  const late = await post("/api/esp", createTelemetry({
+    setpoint: 25,
+    settingsRevision: 1,
+    ack: { commandId, status: "applied", settingsPersisted: true },
+  }));
+  assert.equal(late.status, 200);
+  assert.equal(late.data.command, null);
+  assert.equal(repository.findById(commandId).status, "unconfirmed");
+  assert.deepEqual(repository.findEvents(commandId).map((event) => event.eventType),
+    ["queued", "sent", "ack_timeout"]);
+
+  // Current device state still reflects the actual subsequent telemetry.
+  const poll = await post("/api/server", { id: "Test1" });
+  assert.equal(poll.data.rooms.find((room) => room.id === "Test1").setpoint, 25);
+});
